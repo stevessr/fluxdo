@@ -46,8 +46,9 @@ void main() {
   });
 
   test('按钮与图标底座不写死正圆', () {
-    // 存量是头像、状态圆点、色点、徽标、媒体覆盖层控件等保持圆形的元素
-    const baseline = 79;
+    // 存量是头像、状态圆点、色点、徽标、媒体覆盖层控件等保持圆形的元素。
+    // 合并上游 dev 后新增 1 处：元宇宙 ContentRow 的强调状态圆点（6x6）。
+    const baseline = 80;
     final offenders = _scan(RegExp(r'BoxShape\.circle|CircleBorder\('));
     expect(
       offenders.length,
