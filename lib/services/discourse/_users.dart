@@ -655,21 +655,20 @@ mixin _UsersMixin on _DiscourseServiceBase {
       final response = await _dio.put(
         '/invites/$inviteId.json',
         data: {
-          if (email != null) 'email': email,
-          if (description != null) 'description': description,
-          if (domain != null) 'domain': domain,
-          if (customMessage != null) 'custom_message': customMessage,
-          if (maxRedemptionsAllowed != null)
-            'max_redemptions_allowed': maxRedemptionsAllowed,
+          'email': ?email,
+          'description': ?description,
+          'domain': ?domain,
+          'custom_message': ?customMessage,
+          'max_redemptions_allowed': ?maxRedemptionsAllowed,
           if (clearTopic) 'topic_id': null,
-          if (topicId != null) 'topic_id': topicId,
-          if (groupIds != null) 'group_ids': groupIds,
-          if (groupNames != null) 'group_names': groupNames,
+          'topic_id': ?topicId,
+          'group_ids': ?groupIds,
+          'group_names': ?groupNames,
           if (expiresAt != null)
             'expires_at': expiresAt.toUtc().toIso8601String(),
-          if (sendEmail != null) 'send_email': sendEmail,
-          if (inviteToTopic != null) 'invite_to_topic': inviteToTopic,
-          if (skipEmail != null) 'skip_email': skipEmail,
+          'send_email': ?sendEmail,
+          'invite_to_topic': ?inviteToTopic,
+          'skip_email': ?skipEmail,
         },
       );
       return InviteLinkResponse.fromJson(
@@ -761,15 +760,14 @@ mixin _UsersMixin on _DiscourseServiceBase {
             'domain': domain.trim(),
           if (customMessage != null && customMessage.trim().isNotEmpty)
             'custom_message': customMessage.trim(),
-          if (maxRedemptionsAllowed != null)
-            'max_redemptions_allowed': maxRedemptionsAllowed,
-          if (topicId != null) 'topic_id': topicId,
-          if (groupIds != null) 'group_ids': groupIds,
-          if (groupNames != null) 'group_names': groupNames,
+          'max_redemptions_allowed': ?maxRedemptionsAllowed,
+          'topic_id': ?topicId,
+          'group_ids': ?groupIds,
+          'group_names': ?groupNames,
           if (expiresAt != null)
             'expires_at': expiresAt.toUtc().toIso8601String(),
-          if (inviteToTopic != null) 'invite_to_topic': inviteToTopic,
-          if (skipEmail != null) 'skip_email': skipEmail,
+          'invite_to_topic': ?inviteToTopic,
+          'skip_email': ?skipEmail,
         },
       );
       return Map<String, dynamic>.from(response.data as Map);
