@@ -220,7 +220,7 @@ class BlobImageCache {
 
   static Future<Directory> _ensureRoot() => _rootFuture ??= (() async {
     final tmp = await getTemporaryDirectory();
-    final dir = Directory('$tmp.path/$dirName');
+    final dir = Directory('${tmp.path}/$dirName');
     await dir.create(recursive: true);
     _root = dir;
     return dir;
@@ -247,20 +247,20 @@ class BlobImageCache {
 
   static Future<File> _objectFileFor(String url) async {
     final root = _root ?? await _ensureRoot();
-    return File('$root.path/$objectDirName/${objectNameForUrl(url)}');
+    return File('${root.path}/$objectDirName/${objectNameForUrl(url)}');
   }
 
   static Future<File> _referenceFileFor(String bucket, String key) async {
     final root = _root ?? await _ensureRoot();
     return File(
-      '$root.path/$referenceDirName/$bucket/${referenceNameForKey(key)}',
+      '${root.path}/$referenceDirName/$bucket/${referenceNameForKey(key)}',
     );
   }
 
   /// v10 以前 `bucket/md5(url).ext` 的旧布局，只用于惰性迁移。
   static Future<File> _legacyFileFor(String bucket, String url) async {
     final root = _root ?? await _ensureRoot();
-    return File('$root.path/$bucket/${objectNameForUrl(url)}');
+    return File('${root.path}/$bucket/${objectNameForUrl(url)}');
   }
 
   /// 从 URL 提取扩展名（Telegram `ImageLoader.getHttpUrlExtension` 同款）。
@@ -1089,7 +1089,7 @@ class BlobImageCache {
     if (candidates.isEmpty) return;
     final root = await _ensureRoot();
     final liveTargets = _readReferenceTargetsSync(
-      Directory('$root.path/$referenceDirName'),
+      Directory('${root.path}/$referenceDirName'),
     );
     final protected = _inflight.values
         .map((flight) => objectNameForUrl(flight.url))
@@ -1098,7 +1098,7 @@ class BlobImageCache {
     for (final target in candidates) {
       if (liveTargets.contains(target) || protected.contains(target)) continue;
       try {
-        final file = File('$root.path/$objectDirName/$target');
+        final file = File('${root.path}/$objectDirName/$target');
         if (await file.exists()) await file.delete();
         final metadata = File('${file.path}.http.json');
         if (await metadata.exists()) await metadata.delete();
@@ -1117,8 +1117,8 @@ class BlobImageCache {
     try {
       await _writes.finishWhere((key) => key.startsWith('$bucket|'));
       final root = await _ensureRoot();
-      final refDir = Directory('$root.path/$referenceDirName/$bucket');
-      final legacyDir = Directory('$root.path/$bucket');
+      final refDir = Directory('${root.path}/$referenceDirName/$bucket');
+      final legacyDir = Directory('${root.path}/$bucket');
       final candidates = _readReferenceTargetsSync(refDir);
 
       try {
