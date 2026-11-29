@@ -21,6 +21,7 @@ import 'package:path/path.dart' as p;
 import 'package:dio/dio.dart';
 
 import '../../services/app_error_handler.dart';
+import '../../services/live_photo/live_photo_picker.dart';
 import '../../services/discourse/discourse_service.dart';
 import '../../services/toast_service.dart';
 import '../../utils/platform_utils.dart';
@@ -39,6 +40,7 @@ import 'ai_content_block.dart';
 import 'editor_tools.dart';
 import 'emoji_popover.dart';
 import 'media_upload_helper.dart';
+import 'live_photo_upload.dart';
 import 'uploads/task_controller.dart';
 import 'uploads/upload_task_panel.dart';
 import 'uploads/markdown_insertion_anchor.dart';
@@ -1025,29 +1027,35 @@ class MarkdownToolbarState extends State<MarkdownToolbar> {
     required String name,
     required MarkdownInsertionAnchor anchor,
     required bool image,
+    PreparedMediaUpload? media,
   }) {
     _uploads.add(
       UploadTaskRequest(
         path: path,
         name: name,
         isImage: image,
-        execute: (token, progress) => image
-            ? DiscourseService().uploadImage(
-                path,
-                cancelToken: token,
-                onProgress: progress,
-              )
-            : DiscourseService().uploadFile(
-                path,
-                cancelToken: token,
-                onProgress: progress,
-              ),
+        execute:
+            media?.execute ??
+            (token, progress) => image
+                ? DiscourseService().uploadImage(
+                    path,
+                    cancelToken: token,
+                    onProgress: progress,
+                  )
+                : DiscourseService().uploadFile(
+                    path,
+                    cancelToken: token,
+                    onProgress: progress,
+                  ),
         onCompleted: (task, result) {
           if (!mounted) return;
           _seedUploadCache(result);
           _uploadAnchors.insertBlock(
             anchor,
-            image ? result.toMarkdown(alt: name) : result.toAutoMarkdown(),
+            media?.markdown(result) ??
+                (image
+                    ? result.toMarkdown(alt: name)
+                    : result.toAutoMarkdown()),
           );
         },
       ),
@@ -1057,6 +1065,7 @@ class MarkdownToolbarState extends State<MarkdownToolbar> {
   Future<void> uploadImageFromPath({
     required String imagePath,
     required String imageName,
+    String? motionPath,
     MarkdownInsertionAnchor? insertionAnchor,
   }) async {
     final anchor = insertionAnchor ?? _uploadAnchors.capture();
@@ -1064,17 +1073,31 @@ class MarkdownToolbarState extends State<MarkdownToolbar> {
     _uploadingCount++;
     try {
       if (!mounted) return;
+      final photo = motionPath != null
+          ? PickedPhoto(
+              path: imagePath,
+              name: imageName,
+              motionPath: motionPath,
+            )
+          : await LivePhotoPicker.fromPath(imagePath, imageName);
+      if (!mounted) return;
       final result = await showImageUploadDialog(
         context,
-        imagePath: imagePath,
+        imagePath: photo.path,
         imageName: imageName,
+        motionPath: photo.motionPath,
       );
       if (result == null || !mounted) return;
+      final live = result.motionPath == null
+          ? null
+          : await prepareLivePhotoUpload(context, result);
+      if (!mounted || (result.motionPath != null && live == null)) return;
       _enqueueUpload(
         path: result.path,
         name: result.originalName,
         anchor: anchor,
         image: true,
+        media: live,
       );
       registered = true;
     } catch (e, s) {
@@ -1090,14 +1113,19 @@ class MarkdownToolbarState extends State<MarkdownToolbar> {
     final anchor = _uploadAnchors.capture();
     _uploadingCount++;
     try {
-      final images = await _picker.pickMultiImage();
+      final images = await LivePhotoPicker.pickImages();
       if (!mounted || images.isEmpty) return;
-      if (images.length == 1) {
-        await uploadImageFromPath(
-          imagePath: images.first.path,
-          imageName: images.first.name,
-          insertionAnchor: _uploadAnchors.fork(anchor),
-        );
+      if (images.length == 1 ||
+          images.any((image) => image.motionPath != null)) {
+        for (final image in images) {
+          if (!mounted) return;
+          await uploadImageFromPath(
+            imagePath: image.path,
+            imageName: image.name,
+            motionPath: image.motionPath,
+            insertionAnchor: _uploadAnchors.fork(anchor),
+          );
+        }
         return;
       }
       final results = await showMultiImageUploadDialog(

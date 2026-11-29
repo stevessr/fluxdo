@@ -71,11 +71,16 @@ class NotificationListNotifier
   _fetchFirstPage({
     required NotificationCategory category,
     required NotificationReadFilter filter,
+    // 首屏加载允许与在途请求合并；手动刷新与后台静默同步不合并。
+    bool allowCoalescing = false,
   }) async {
     final service = ref.read(discourseServiceProvider);
 
     if (category == NotificationCategory.all) {
-      final response = await service.getNotifications(filter: filter.query);
+      final response = await service.getNotifications(
+        filter: filter.query,
+        allowCoalescing: allowCoalescing,
+      );
       return (
         page: PagedPage(
           items: response.notifications,
@@ -95,6 +100,7 @@ class NotificationListNotifier
       limit: _historyPageSize,
       silent: true,
       bumpLastSeenReviewable: false,
+      allowCoalescing: allowCoalescing,
     );
     final items = response.notifications
         .where(category.matches)
@@ -113,7 +119,12 @@ class NotificationListNotifier
     ref.onDispose(() => _realtimeSyncTimer?.cancel());
     _seenRealtimeIds.clear();
     resetPagingState();
-    final result = await _fetchFirstPage(category: _category, filter: _filter);
+    // 首屏允许与在途的同类请求合并，避免进入页面时重复拉取。
+    final result = await _fetchFirstPage(
+      category: _category,
+      filter: _filter,
+      allowCoalescing: true,
+    );
     if (!ref.mounted || generation != _refreshGeneration) {
       // A selection change already started a newer refresh. Keep its result.
       return state.value ?? const <DiscourseNotification>[];

@@ -18,7 +18,9 @@ final cdkUserInfoProvider =
 
 class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
   static const String _cacheKey = 'cdk_user_info';
-  static const String _cdkEnabledKey = 'cdk_enabled';
+
+  /// 开关状态的存储键。元宇宙页与卡片都按这个键读写。
+  static const String enabledKey = 'cdk_enabled';
   static const String _cacheUserKey = 'cdk_user_info_username';
 
   Future<CdkUserInfo?>? _inFlightFetch;
@@ -40,10 +42,10 @@ class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
   }
 
   Future<void> _migrateLegacy(SharedPreferences prefs, String username) async {
-    final enabledKey = _key(_cdkEnabledKey, username);
+    final scopedEnabledKey = _key(enabledKey, username);
     final cacheKey = _key(_cacheKey, username);
     final cacheUserKey = _key(_cacheUserKey, username);
-    if (prefs.containsKey(enabledKey) ||
+    if (prefs.containsKey(scopedEnabledKey) ||
         prefs.containsKey(cacheKey) ||
         prefs.containsKey(cacheUserKey)) {
       return;
@@ -52,14 +54,16 @@ class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
     final legacyUser = prefs.getString(_cacheUserKey);
     final legacyCacheUserMatches = legacyUser == null || legacyUser == username;
     if (legacyCacheUserMatches) {
-      final legacyEnabled = prefs.getBool(_cdkEnabledKey);
+      final legacyEnabled = prefs.getBool(enabledKey);
       final legacyCache = prefs.getString(_cacheKey);
-      if (legacyEnabled != null) await prefs.setBool(enabledKey, legacyEnabled);
+      if (legacyEnabled != null) {
+        await prefs.setBool(scopedEnabledKey, legacyEnabled);
+      }
       if (legacyCache != null) await prefs.setString(cacheKey, legacyCache);
       if (legacyUser != null) await prefs.setString(cacheUserKey, username);
     }
     await Future.wait([
-      prefs.remove(_cdkEnabledKey),
+      prefs.remove(enabledKey),
       prefs.remove(_cacheKey),
       prefs.remove(_cacheUserKey),
     ]);
@@ -90,8 +94,7 @@ class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
         await _currentUsername() != username) {
       return null;
     }
-
-    final enabled = prefs.getBool(_key(_cdkEnabledKey, username)) ?? false;
+    final enabled = prefs.getBool(_key(enabledKey, username)) ?? false;
     if (!enabled) return null;
 
     CdkUserInfo? cachedInfo;
@@ -167,7 +170,7 @@ class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
     if (!AuthSession().isValid(generation) ||
         requestGeneration != _requestGeneration ||
         await _currentUsername() != username ||
-        !(prefs.getBool(_key(_cdkEnabledKey, username)) ?? false)) {
+        !(prefs.getBool(_key(enabledKey, username)) ?? false)) {
       return null;
     }
 
@@ -281,7 +284,7 @@ class CdkUserInfoNotifier extends AsyncNotifier<CdkUserInfo?> {
     _inFlightFetch = null;
     ref.read(cdkOAuthServiceProvider).cancelPendingRequests();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_key(_cdkEnabledKey, username), false);
+    await prefs.setBool(_key(enabledKey, username), false);
     await _clearCache(prefs, username);
     if (!AuthSession().isValid(generation) ||
         await _currentUsername() != username) {

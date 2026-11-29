@@ -5,6 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../blob_image_cache.dart';
 import '../discourse_cache_manager.dart';
+import '../live_photo/live_photo_cache.dart';
+import '../plugin_image_cache.dart';
 
 /// 图片缓存分类（Telegram Storage Usage 式明细的口径）。
 enum ImageCacheCategory { content, emoji, avatar, sticker, external, other }
@@ -36,39 +38,60 @@ class ImageCacheUsage {
 
 /// 缓存大小计算服务。
 class CacheSizeService {
-  /// 统计/删除口径：blob 缓存根目录 + legacy cache_manager 残留目录。
-  static const _cacheKeys = [BlobImageCache.dirName, ...kLegacyImageCacheKeys];
+  /// 统计/删除口径：blob 缓存根目录 + Live Photo 缓存 + legacy cache_manager
+  /// 残留目录（v9 迁移后为空，防被杀断残留）。都在 `getTemporaryDirectory()` 下。
+  static const _cacheKeys = [
+    BlobImageCache.dirName,
+    LivePhotoCache.dirName,
+    ...kLegacyImageCacheKeys,
+  ];
 
   /// 获取共享图片缓存完整统计。
   ///
-  /// Blob 主体统计已经在 isolate 中完成；这里只聚合旧 cache_manager
-  /// 残留和迁移 `.trash`，让数据管理页可以一次请求拿到一致快照。
+  /// Blob 主体统计已经在 isolate 中完成；这里只聚合旧 cache_manager 残留、
+  /// 迁移 `.trash`、Live Photo 与插件图片缓存，让数据管理页可以一次请求
+  /// 拿到一致快照。
   static Future<ImageCacheUsage> getImageCacheUsage() async {
     final tempDir = await getTemporaryDirectory();
     final blobFuture = BlobImageCache.getUsage();
     final otherFuture = _getOtherImageCacheSize(tempDir);
-    final results = await Future.wait([blobFuture, otherFuture]);
+    // Live Photo 与插件图片缓存都在 blob 根目录之外，单独统计后并入对应分类。
+    final livePhotoFuture = _getDirectorySize(
+      Directory('${tempDir.path}/${LivePhotoCache.dirName}'),
+    );
+    final pluginFuture = PluginImageCache.shared.size();
+    final results = await Future.wait([
+      blobFuture,
+      otherFuture,
+      livePhotoFuture,
+      pluginFuture,
+    ]);
     final blob = results[0] as BlobImageCacheUsage;
     final other = results[1] as int;
+    final livePhoto = results[2] as int;
+    final plugin = results[3] as int;
     final b = blob.bucketBytes;
+    final extra = other + livePhoto + plugin;
 
     final breakdown = <ImageCacheCategory, int>{
       ImageCacheCategory.content:
           (b[BlobImageCache.contentBucket] ?? 0) +
-          (b[BlobImageCache.originalBucket] ?? 0),
+          (b[BlobImageCache.originalBucket] ?? 0) +
+          livePhoto,
       ImageCacheCategory.emoji: b[BlobImageCache.emojiBucket] ?? 0,
       ImageCacheCategory.avatar: b[BlobImageCache.avatarBucket] ?? 0,
       ImageCacheCategory.sticker:
           (b[BlobImageCache.stickerOriginalBucket] ?? 0) +
           (b[BlobImageCache.stickerThumbBucket] ?? 0),
-      ImageCacheCategory.external: b[BlobImageCache.externalBucket] ?? 0,
+      ImageCacheCategory.external:
+          (b[BlobImageCache.externalBucket] ?? 0) + plugin,
       ImageCacheCategory.other: other,
     };
 
     return ImageCacheUsage(
       breakdown: Map<ImageCacheCategory, int>.unmodifiable(breakdown),
-      physicalBytes: blob.diskBytes + other,
-      logicalBytes: blob.logicalBytes + other,
+      physicalBytes: blob.diskBytes + extra,
+      logicalBytes: blob.logicalBytes + extra,
       deduplicatedBytes: blob.deduplicatedBytes,
       objectCount: blob.objectCount,
       referenceCount: blob.referenceCount,
@@ -114,6 +137,7 @@ class CacheSizeService {
       case ImageCacheCategory.content:
         await BlobImageCache.clearBucket(BlobImageCache.contentBucket);
         await BlobImageCache.clearBucket(BlobImageCache.originalBucket);
+        await LivePhotoCache.instance.clear();
       case ImageCacheCategory.emoji:
         await BlobImageCache.clearBucket(BlobImageCache.emojiBucket);
       case ImageCacheCategory.avatar:
@@ -123,6 +147,7 @@ class CacheSizeService {
         await BlobImageCache.clearBucket(BlobImageCache.stickerThumbBucket);
       case ImageCacheCategory.external:
         await BlobImageCache.clearBucket(BlobImageCache.externalBucket);
+        await PluginImageCache.shared.clear();
       case ImageCacheCategory.other:
         for (final key in kLegacyImageCacheKeys) {
           await deleteDir(key);
@@ -173,8 +198,12 @@ class CacheSizeService {
 
   /// 删除所有图片缓存目录。
   static Future<void> deleteImageCacheDirs() async {
+    await PluginImageCache.shared.clear();
+    await LivePhotoCache.instance.clear();
     final tempDir = await getTemporaryDirectory();
     for (final key in _cacheKeys) {
+      // Live 缓存由服务等待在途任务后清理，不能再次删除新一轮下载目录。
+      if (key == LivePhotoCache.dirName) continue;
       final dir = Directory('${tempDir.path}/$key');
       if (await dir.exists()) {
         await dir.delete(recursive: true);

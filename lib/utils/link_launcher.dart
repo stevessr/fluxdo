@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../config/site_customization.dart';
 import '../constants.dart';
+import '../modules/metaverse/metaverse_link_router.dart';
 import '../modules/mini_apps/mini_app_navigation.dart';
 import '../pages/badge_page.dart';
 import '../pages/boards_page.dart';
@@ -22,13 +23,14 @@ import '../pages/mini_apps_page.dart';
 import '../pages/webview_page.dart';
 import '../providers/category_provider.dart';
 import '../providers/preferences_provider.dart';
+import '../providers/core_providers.dart';
 import '../providers/selected_topic_provider.dart';
-import '../services/discourse/discourse_service.dart';
 import '../services/toast_service.dart';
 import '../l10n/s.dart';
 import '../services/system_browser_service.dart';
 import '../widgets/auth/login_browser_picker_sheet.dart';
 import '../widgets/common/external_link_confirm_dialog.dart';
+import '../widgets/common/loading_dialog.dart';
 import '../widgets/content/discourse_html_content/image_utils.dart';
 import '../widgets/layout/home_workspace_scope.dart';
 import 'discourse_url_parser.dart';
@@ -38,6 +40,8 @@ import 'link_security.dart';
 import 'url_helper.dart';
 
 const _browserChannel = MethodChannel('com.github.lingyan000.fluxdo/browser');
+
+enum LinkOpenMode { preference, inApp, ask, external }
 
 /// 检查 URL 是否属于站点内部链接（主域名或子域名）
 bool isInternalUrl(Uri uri) {
@@ -89,6 +93,8 @@ Future<void> launchExternalLink(
   Future<ExternalLinkOpenChoice?> Function(String url, LinkRiskLevel risk)?
   confirm,
   Future<void> Function(String url)? showBlocked,
+  bool preferSessionBrowser = false,
+  LinkOpenMode mode = LinkOpenMode.preference,
 }) async {
   if (url.isEmpty) return;
   final uri = Uri.tryParse(url);
@@ -96,9 +102,11 @@ Future<void> launchExternalLink(
 
   // 链接安全检查
   ExternalLinkOpenChoice? explicitChoice;
+  var riskLevel = LinkRiskLevel.normal;
+  var needsConfirmation = mode == LinkOpenMode.ask;
   final config = AppConstants.siteCustomization.linkSecurityConfig;
   if (config != null && config.enableExitConfirmation) {
-    final riskLevel = LinkSecurity.checkUrl(url, config);
+    riskLevel = LinkSecurity.checkUrl(url, config);
 
     switch (riskLevel) {
       case LinkRiskLevel.internal:
@@ -110,15 +118,22 @@ Future<void> launchExternalLink(
         await (showBlocked?.call(url) ?? showLinkBlockedDialog(context, url));
         return;
       case LinkRiskLevel.normal:
+        needsConfirmation =
+            needsConfirmation || mode == LinkOpenMode.preference;
+        break;
       case LinkRiskLevel.risky:
       case LinkRiskLevel.dangerous:
-        // 需要确认的链接，显示确认对话框
-        explicitChoice =
-            await (confirm?.call(url, riskLevel) ??
-                showExternalLinkConfirmDialog(context, url, riskLevel));
-        if (explicitChoice == null) return;
+        needsConfirmation = true;
         break;
     }
+  }
+
+  if (!context.mounted) return;
+  if (needsConfirmation) {
+    explicitChoice =
+        await (confirm?.call(url, riskLevel) ??
+            showExternalLinkConfirmDialog(context, url, riskLevel));
+    if (explicitChoice == null) return;
   }
 
   // 安全确认对话框关闭时，原帖子/页面可能已经被滚动回收或导航销毁。
@@ -127,10 +142,14 @@ Future<void> launchExternalLink(
   final preferInApp = switch (explicitChoice) {
     ExternalLinkOpenChoice.inAppBrowser => true,
     ExternalLinkOpenChoice.systemBrowser => false,
-    null => ProviderScope.containerOf(
-      context,
-      listen: false,
-    ).read(preferencesProvider).openExternalLinksInAppBrowser,
+    null when mode == LinkOpenMode.inApp => true,
+    null when mode == LinkOpenMode.external => false,
+    null =>
+      preferSessionBrowser ||
+          ProviderScope.containerOf(
+            context,
+            listen: false,
+          ).read(preferencesProvider).openExternalLinksInAppBrowser,
   };
 
   if (preferInApp && (uri.scheme == 'http' || uri.scheme == 'https')) {
@@ -181,9 +200,17 @@ Future<void> launchContentLink(
   if (url.isEmpty) return;
   if (url.startsWith('//')) url = UrlHelper.resolveUrl(url);
   if (url.startsWith('upload://')) {
-    url = await DiscourseService().resolveShortUrlForLink(url) ?? url;
+    final service = ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(discourseServiceProvider);
+    final resolved = await LoadingDialog.run(
+      context,
+      () async => await service.resolveShortUrlForLink(url) ?? url,
+    );
     // 短链解析期间列表项可能已离开缓存范围并被销毁，不能再使用旧 context。
-    if (!context.mounted) return;
+    if (!context.mounted || resolved == null) return;
+    url = resolved;
   }
 
   final internal = isInternalUrlString(url);
@@ -212,8 +239,14 @@ Future<void> launchContentLink(
   if (internal && await openMiniAppLink(context, url)) return;
   if (!context.mounted) return;
 
-  // Site-hosted mini apps run in their original web origin with the active
-  // account's primed cookies; they are not HTML post fragments.
+  // 已开启服务的声明式链接；路由层限制第三方不能覆盖论坛内链。
+  if (await openMetaverseLink(context, url)) {
+    return;
+  }
+  if (!context.mounted) return;
+
+  // 站内应用由站点自身的源站承载，使用当前账号已预热的 Cookie，
+  // 不是帖子 HTML 片段。
   if (internal && DiscourseUrlParser.isMiniAppsDirectory(url)) {
     await Navigator.of(context)
         .push(InteractionPageRoute(builder: (_) => const MiniAppsPage()));

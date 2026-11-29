@@ -1,4 +1,5 @@
 import 'package:common_ui/common_ui.dart';
+
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -34,6 +35,7 @@ import '../widgets/common/notification_icon_button.dart';
 import '../widgets/common/flair_badge.dart';
 import '../widgets/common/smart_avatar.dart';
 import '../providers/app_state_refresher.dart';
+import '../modules/metaverse/metaverse_registry.dart';
 import 'metaverse_page.dart';
 
 import 'package:ai_model_manager/ai_model_manager.dart';
@@ -52,8 +54,6 @@ import '../widgets/cdk_balance_card.dart';
 import '../widgets/profile_stats_card.dart';
 import '../widgets/common/spotlight_overlay.dart';
 import 'profile_stats_edit_page.dart';
-import '../services/ldc_oauth_service.dart';
-import '../services/cdk_oauth_service.dart';
 import '../l10n/s.dart';
 import '../navigation/nav_action_bus.dart';
 import '../services/toast_service.dart';
@@ -137,18 +137,13 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
           .read(discourseServiceProvider)
           .getCurrentUsername();
       if (!AuthSession().isValid(generation)) return;
-      final ldcEnabled = username != null
-          ? prefs.getBool(
-                  AccountManager.accountScopedKey('ldc_enabled', username),
-                ) ??
-                false
-          : false;
-      final cdkEnabled = username != null
-          ? prefs.getBool(
-                  AccountManager.accountScopedKey('cdk_enabled', username),
-                ) ??
-                false
-          : false;
+      // 开关状态按账号隔离存储，键名统一走 AccountManager 的命名规则。
+      bool enabledFor(String baseKey) =>
+          username != null &&
+          (prefs.getBool(AccountManager.accountScopedKey(baseKey, username)) ??
+              false);
+      final ldcEnabled = enabledFor(LdcUserInfoNotifier.enabledKey);
+      final cdkEnabled = enabledFor(CdkUserInfoNotifier.enabledKey);
       await Future.wait([
         ref.read(currentUserProvider.notifier).refreshSilently(force: true),
         ref.read(userSummaryProvider.notifier).refresh(),
@@ -335,46 +330,41 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
   }
 
   Future<void> _reauthorizeLdc() async {
-    final generation = AuthSession().generation;
     if (!mounted || _ldcProcessing) return;
-    setState(() => _ldcProcessing = true);
-    try {
-      final service = LdcOAuthService();
-      final result = await service.reauthorize(context);
-      if (result && mounted && AuthSession().isValid(generation)) {
-        await ref.read(ldcUserInfoProvider.notifier).refresh();
-        if (mounted) {
-          ToastService.showSuccess(S.current.profile_ldcReauthSuccess);
-        }
-      }
-    } catch (e) {
-      if (mounted && AuthSession().isValid(generation)) {
-        ToastService.showError(S.current.metaverse_authFailed(e.toString()));
-      }
-    } finally {
-      if (mounted) setState(() => _ldcProcessing = false);
-    }
+    await _reauthorizeBuiltin('ldc', (value) => _ldcProcessing = value);
   }
 
   Future<void> _reauthorizeCdk() async {
-    final generation = AuthSession().generation;
     if (!mounted || _cdkProcessing) return;
-    setState(() => _cdkProcessing = true);
+    await _reauthorizeBuiltin('cdk', (value) => _cdkProcessing = value);
+  }
+
+  /// 重新授权内置服务。
+  ///
+  /// 授权流程、会话刷新与提示文案都由服务自己提供，个人页只管转圈和提示，
+  /// 与元宇宙页共用同一套 [MetaverseService] 实现。
+  Future<void> _reauthorizeBuiltin(
+    String id,
+    void Function(bool value) setProcessing,
+  ) async {
+    // 授权过程可能跨账号切换，收尾前用 generation 确认仍是同一会话。
+    final generation = AuthSession().generation;
+    final service = builtinMetaverseServices.firstWhere((s) => s.id == id);
+    setState(() => setProcessing(true));
     try {
-      final service = CdkOAuthService();
-      final result = await service.reauthorize(context);
-      if (result && mounted && AuthSession().isValid(generation)) {
-        await ref.read(cdkUserInfoProvider.notifier).refresh();
-        if (mounted) {
-          ToastService.showSuccess(S.current.profile_cdkReauthSuccess);
-        }
+      final done = await service.reauthorize(
+        context,
+        ProviderScope.containerOf(context, listen: false),
+      );
+      if (done && mounted && AuthSession().isValid(generation)) {
+        ToastService.showSuccess(service.reauthorizedMessage());
       }
     } catch (e) {
       if (mounted && AuthSession().isValid(generation)) {
         ToastService.showError(S.current.metaverse_authFailed(e.toString()));
       }
     } finally {
-      if (mounted) setState(() => _cdkProcessing = false);
+      if (mounted) setState(() => setProcessing(false));
     }
   }
 
@@ -698,18 +688,14 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
         final username = ref.watch(
           currentUserProvider.select((value) => value.value?.username),
         );
-        final ldcEnabled = username != null
-            ? prefs.getBool(
-                    AccountManager.accountScopedKey('ldc_enabled', username),
-                  ) ??
-                  false
-            : false;
-        final cdkEnabled = username != null
-            ? prefs.getBool(
-                    AccountManager.accountScopedKey('cdk_enabled', username),
-                  ) ??
-                  false
-            : false;
+        bool enabledFor(String baseKey) =>
+            username != null &&
+            (prefs.getBool(
+                  AccountManager.accountScopedKey(baseKey, username),
+                ) ??
+                false);
+        final ldcEnabled = enabledFor(LdcUserInfoNotifier.enabledKey);
+        final cdkEnabled = enabledFor(CdkUserInfoNotifier.enabledKey);
 
         if (!ldcEnabled && !cdkEnabled) return const SizedBox.shrink();
 
@@ -741,7 +727,9 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
   Widget _buildError(ThemeData theme, String error) {
     return Card(
       color: theme.colorScheme.errorContainer.withValues(alpha: 0.3),
-      shape: RoundedSuperellipseBorder(borderRadius: context.shapes.borderRadius(20)),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(20),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
@@ -827,7 +815,9 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     ];
 
     return Card(
-      shape: RoundedSuperellipseBorder(borderRadius: context.shapes.borderRadius(20)),
+      shape: RoundedSuperellipseBorder(
+        borderRadius: context.shapes.borderRadius(20),
+      ),
       clipBehavior: Clip.antiAlias,
       child: Padding(
         padding: const EdgeInsets.all(12),

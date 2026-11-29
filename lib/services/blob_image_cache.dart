@@ -1,21 +1,28 @@
 import 'dart:async';
-import 'dart:convert' show utf8;
+import 'dart:convert' show utf8, jsonDecode, jsonEncode;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart' show md5;
+import 'package:dio/dio.dart' show Headers;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:dio/dio.dart' show CancelToken;
-
-import 'dio_http_client.dart';
 import '../utils/image_format.dart';
 import '../utils/svg_utils.dart';
+import 'android_avif_decoder.dart';
+import 'app_logger.dart';
+import 'auth_session.dart';
+import 'dio_http_client.dart';
+import 'image_cache_write_queue.dart';
+import 'image_http_cache_policy.dart';
+import 'image_stream_lifecycle.dart';
+import 'request_cancellation.dart';
+import 'svg_image_cookies.dart';
 
 /// Blob 图片缓存的磁盘使用统计。
 ///
@@ -75,6 +82,12 @@ class _CacheRefStat {
 /// bucket 仍负责保留期、容量上限和分类清理。删除一个 bucket 只删除它
 /// 的引用；只有最后一个引用消失后才回收物理对象，所以共享不会破坏
 /// Telegram Storage Usage 式的分类管理语义。
+///
+/// ## 下载与落盘
+///
+/// 同一 URL 的在途下载去重并共享取消租约；字节先返回给解码，落盘交给
+/// [ImageCacheWriteQueue] 在预算内后台原子写入。SVG 按响应的 HTTP 有效期
+/// 复用（[svgPolicy]），动态图（no-store / 携带身份 Cookie）不落盘。
 class BlobImageCache {
   BlobImageCache._();
 
@@ -120,8 +133,84 @@ class BlobImageCache {
   static Directory? _root;
   static Future<Directory>? _rootFuture;
 
-  /// 同 URL 在途下载全局去重，不再把 bucket 算进下载身份。
-  static final Map<String, Future<Uint8List>> _inflight = {};
+  /// 同 key 在途下载去重。
+  static final Map<String, _ImageFlight> _inflight = {};
+  static final _writes = ImageCacheWriteQueue();
+  static int _generation = 0;
+  static final _bucketGenerations = <String, int>{};
+  static final _clearing = <String, int>{};
+  static int _clearingAll = 0;
+  static DioHttpClient? _testClient;
+  static Future<void> Function()? _beforeWriteForTesting;
+  static final _svgPolicies = <String, ImageHttpCachePolicy>{};
+
+  /// [fetch] 回退语义下已确认 404 的主地址(bucket + url)。
+  static final Set<String> _missingPrimaries = {};
+
+  /// 渲染产物只能在对应网络响应仍新鲜时按 URL 复用。
+  static ImageHttpCachePolicy? svgPolicy(String bucket, String url) =>
+      _svgPolicies[_requestKey(bucket, url)];
+
+  static void _rememberSvgPolicy(String key, ImageHttpCachePolicy policy) {
+    _svgPolicies.remove(key);
+    _svgPolicies[key] = policy;
+    while (_svgPolicies.length > 256) {
+      _svgPolicies.remove(_svgPolicies.keys.first);
+    }
+  }
+
+  static Future<ImageHttpCachePolicy?> _readSvgPolicy(
+    String bucket,
+    String url,
+  ) async {
+    final key = _requestKey(bucket, url);
+    final known = _svgPolicies[key];
+    if (known != null) return known;
+    try {
+      final object = await _objectFileFor(url);
+      final json = jsonDecode(
+        await File('${object.path}.http.json').readAsString(),
+      );
+      final policy = ImageHttpCachePolicy.fromJson(
+        json as Map<String, dynamic>,
+      );
+      if (key == _requestKey(bucket, url)) _rememberSvgPolicy(key, policy);
+      return policy;
+    } catch (_) {
+      // 旧版本只有图片文件；没有响应头就不能认定同 URL 的 SVG 仍有效。
+      return null;
+    }
+  }
+
+  static String _requestKey(String bucket, String url) =>
+      '$bucket|$_generation|${_bucketGenerations[bucket] ?? 0}|$url';
+
+  @visibleForTesting
+  static Future<void> configureForTesting({
+    Directory? root,
+    DioHttpClient? client,
+    Future<void> Function()? beforeWrite,
+  }) async {
+    await Future.wait(
+      _inflight.values.map(
+        (flight) => flight.future.catchError((_) => Uint8List(0)),
+      ),
+    );
+    await _writes.finishWhere((_) => true);
+    _root = root;
+    _rootFuture = root == null ? null : Future.value(root);
+    _testClient = client;
+    _beforeWriteForTesting = beforeWrite;
+    _touched.clear();
+    _missingPrimaries.clear();
+    _svgPolicies.clear();
+    _referenceTargets.clear();
+    _generation++;
+  }
+
+  /// 本会话已 touch 过的文件,每 key 只 touch 一次(给淘汰扫描供
+  /// 时间戳;mtime 精度要求是"天"级,会话内重复 touch 纯浪费 IO)。
+  static final Set<String> _touched = {};
 
   /// 本会话已经写过的引用目标。
   ///
@@ -131,7 +220,7 @@ class BlobImageCache {
 
   static Future<Directory> _ensureRoot() => _rootFuture ??= (() async {
     final tmp = await getTemporaryDirectory();
-    final dir = Directory('${tmp.path}/$dirName');
+    final dir = Directory('$tmp.path/$dirName');
     await dir.create(recursive: true);
     _root = dir;
     return dir;
@@ -158,20 +247,20 @@ class BlobImageCache {
 
   static Future<File> _objectFileFor(String url) async {
     final root = _root ?? await _ensureRoot();
-    return File('${root.path}/$objectDirName/${objectNameForUrl(url)}');
+    return File('$root.path/$objectDirName/${objectNameForUrl(url)}');
   }
 
   static Future<File> _referenceFileFor(String bucket, String key) async {
     final root = _root ?? await _ensureRoot();
     return File(
-      '${root.path}/$referenceDirName/$bucket/${referenceNameForKey(key)}',
+      '$root.path/$referenceDirName/$bucket/${referenceNameForKey(key)}',
     );
   }
 
   /// v10 以前 `bucket/md5(url).ext` 的旧布局，只用于惰性迁移。
   static Future<File> _legacyFileFor(String bucket, String url) async {
     final root = _root ?? await _ensureRoot();
-    return File('${root.path}/$bucket/${objectNameForUrl(url)}');
+    return File('$root.path/$bucket/${objectNameForUrl(url)}');
   }
 
   /// 从 URL 提取扩展名（Telegram `ImageLoader.getHttpUrlExtension` 同款）。
@@ -191,10 +280,13 @@ class BlobImageCache {
   static final RegExp _extPattern = RegExp(r'^[a-z0-9]+$');
 
   static bool _isSafeObjectName(String value) =>
-      value.isNotEmpty && !value.contains('/') && !value.contains('\\');
+      value.isNotEmpty && !value.contains('/') && !value.contains(r'\\');
 
   static bool _isTempPath(String path) =>
       path.endsWith('.tmp') || path.contains('.tmp.');
+
+  /// 响应头元数据与共享对象同目录，靠后缀区分；不参与对象统计与淘汰。
+  static bool _isHttpPolicyFile(String path) => path.endsWith('.http.json');
 
   /// 为 bucket/key 建立或刷新逻辑引用。
   ///
@@ -230,7 +322,9 @@ class BlobImageCache {
   /// A login/challenge page can be returned with HTTP 200. It is not an
   /// image, even when the URL ends in .png. Do not persist or reuse it.
   static bool _isHtmlResponse(Uint8List bytes) {
-    final prefix = String.fromCharCodes(bytes.take(512)).trimLeft().toLowerCase();
+    final prefix = String.fromCharCodes(bytes.take(512))
+        .trimLeft()
+        .toLowerCase();
     return prefix.startsWith('<!doctype html') ||
         prefix.startsWith('<html') ||
         prefix.startsWith('<head') ||
@@ -308,7 +402,11 @@ class BlobImageCache {
     String key, {
     String? url,
   }) async {
+    if (_clearingAll > 0 || _clearing.containsKey(bucket)) return null;
     final resourceUrl = url ?? key;
+    // 刚下载完、还在后台落盘的字节直接复用，不再回读磁盘。
+    final pending = _writes[_requestKey(bucket, resourceUrl)];
+    if (pending != null) return pending.bytes;
     var object = await _objectFileFor(resourceUrl);
     var bytes = await _readObject(object);
     if (bytes == null) {
@@ -317,12 +415,24 @@ class BlobImageCache {
     }
     if (bytes == null) return null;
     await _ensureReference(bucket, key, object);
+    // 引用文件的 mtime 就是该逻辑引用的 LRU 时间，命中时续一次。
+    _touch(await _referenceFileFor(bucket, key));
     return bytes;
   }
 
-  static Future<void> _writeObject(String url, Uint8List bytes) async {
-    final object = await _objectFileFor(url);
+  /// 写入缓存。不同 key 只要 [url] 相同，最终都引用同一个物理文件。
+  static Future<void> write(
+    String bucket,
+    String key,
+    Uint8List bytes, {
+    String? url,
+  }) async {
+    final elapsed = Stopwatch()..start();
+    var completed = false;
+    final resourceUrl = url ?? key;
+    final object = await _objectFileFor(resourceUrl);
     try {
+      await _beforeWriteForTesting?.call();
       await object.parent.create(recursive: true);
       final tmp = File(
         '${object.path}.tmp.${DateTime.now().microsecondsSinceEpoch}',
@@ -334,23 +444,27 @@ class BlobImageCache {
         if (await object.exists()) await object.delete();
         await tmp.rename(object.path);
       }
-    } catch (e) {
-      debugPrint('[BlobImageCache] 写共享对象失败 $url: $e');
-    }
-  }
-
-  /// 写入缓存。不同 key 只要 [url] 相同，最终都引用同一个物理文件。
-  static Future<void> write(
-    String bucket,
-    String key,
-    Uint8List bytes, {
-    String? url,
-  }) async {
-    final resourceUrl = url ?? key;
-    await _writeObject(resourceUrl, bytes);
-    final object = await _objectFileFor(resourceUrl);
-    if (await object.exists()) {
       await _ensureReference(bucket, key, object);
+      completed = true;
+    } catch (e) {
+      debugPrint('[BlobImageCache] write 失败 $bucket/$key: $e');
+    } finally {
+      elapsed.stop();
+      if (elapsed.elapsedMilliseconds >= 250 ||
+          AppLogger.verboseNotifier.value) {
+        AppLogger.info(
+          '图片缓存写入耗时',
+          tag: 'ImageCache',
+          fields: {
+            'type': 'performance',
+            'event': 'image_cache_write_timing',
+            'bucket': bucket,
+            'bytes': bytes.lengthInBytes,
+            'writeMs': elapsed.elapsedMilliseconds,
+            'completed': completed,
+          },
+        );
+      }
     }
   }
 
@@ -358,6 +472,16 @@ class BlobImageCache {
   ///
   /// [cacheKey] 只决定逻辑引用；下载和 payload 永远以 URL 为身份，所以
   /// 不同 key / bucket 对同一 URL 的并发调用也只会发生一次 HTTP 请求。
+  ///
+  /// [fallbackUrl]:[url] 返回 404 时改取的地址(emoji 展示表情集缺图回退
+  /// 站点表情集)。**只认 404** —— 网络错误也回退会把临时故障固化成另一
+  /// 套画风落盘。确认缺图的地址本次运行内记住,后续直接取回退地址。
+  ///
+  /// SVG 按响应的 HTTP 有效期缓存；[revalidate] 在主动刷新时跳过有效期，
+  /// 仍可用 ETag / Last-Modified 校验。普通位图沿用现有文件缓存策略。
+  ///
+  /// [refresh] 供解码器在拿到坏 payload 后重取一份：跳过缓存直读，但不
+  /// 改变 URL 的下载身份，也不删除共享引用。
   static Future<Uint8List> fetch(
     String bucket,
     String url, {
@@ -366,97 +490,327 @@ class BlobImageCache {
     void Function(int received, int? total)? onProgress,
     CancelToken? cancellation,
     String? fallbackUrl,
+    bool revalidate = false,
     bool refresh = false,
   }) async {
     final key = cacheKey ?? url;
-    // A decoder can request a fresh copy of a corrupt payload without
-    // deleting shared references or changing the URL's download identity.
-    if (!refresh) {
-      final cached = await read(bucket, key, url: url);
-      if (cached != null) return cached;
-    }
-
-    Future<Uint8List> download(String sourceUrl) async {
-      if (cancellation?.isCancelled ?? false) throw cancellation!.cancelError!;
-      final existing = _inflight[sourceUrl];
-      final future = existing ?? _downloadObject(
+    if (fallbackUrl == null || fallbackUrl == url) {
+      return _fetchOne(
         bucket,
-        sourceUrl,
+        url,
         priority,
         onProgress,
-      ).whenComplete(() => _inflight.remove(sourceUrl));
-      if (existing == null) _inflight[sourceUrl] = future;
-      return future;
+        cancellation,
+        revalidate,
+        refresh,
+        cacheKey: key,
+      );
     }
-
-    late final Uint8List bytes;
-    var resolvedUrl = url;
-    try {
-      bytes = await download(url);
-    } on HttpStatusException catch (error) {
-      if (error.statusCode != 404 || fallbackUrl == null || fallbackUrl == url) {
-        rethrow;
+    final missingKey = _requestKey(bucket, url);
+    if (!_missingPrimaries.contains(missingKey)) {
+      try {
+        return await _fetchOne(
+          bucket,
+          url,
+          priority,
+          onProgress,
+          cancellation,
+          revalidate,
+          refresh,
+          cacheKey: key,
+        );
+      } on HttpStatusException catch (e) {
+        if (e.statusCode != 404) rethrow;
+        _missingPrimaries.add(missingKey);
       }
-      resolvedUrl = fallbackUrl;
-      bytes = await download(fallbackUrl);
     }
-    if (cancellation?.isCancelled ?? false) throw cancellation!.cancelError!;
-    final object = await _objectFileFor(resolvedUrl);
-    await _ensureReference(bucket, key, object);
+    final bytes = await _fetchOne(
+      bucket,
+      fallbackUrl,
+      priority,
+      onProgress,
+      cancellation,
+      revalidate,
+      refresh,
+      cacheKey: key,
+    );
+    // 逻辑 key 指向回退地址的 payload：后续展示仍按原 URL 请求，引用
+    // 则挂到实际取到的对象上，分类清理才能带上它。
+    await _ensureReference(bucket, key, await _objectFileFor(fallbackUrl));
     return bytes;
   }
 
+  static Future<Uint8List> _fetchOne(
+    String bucket,
+    String url,
+    DownloadPriority priority,
+    void Function(int received, int? total)? onProgress,
+    CancelToken? cancellation,
+    bool revalidate,
+    bool refresh, {
+    required String cacheKey,
+  }) async {
+    cancellation?.throwIfCancellationRequested();
+    final cached = refresh ? null : await read(bucket, cacheKey, url: url);
+    cancellation?.throwIfCancellationRequested();
+    ImageHttpCachePolicy? policy;
+    SvgImageCookieSnapshot? cookies;
+    if (httpUrlExtension(url, '') == 'svg' ||
+        svgPolicy(bucket, url) != null ||
+        (cached != null && SvgUtils.isSvgBytes(cached))) {
+      cookies = await SvgImageCookies.forRequest(
+        Uri.parse(url),
+        refresh: revalidate,
+      );
+      cancellation?.throwIfCancellationRequested();
+    }
+    if (cached != null) {
+      if (!_isSvg(url, cached)) return cached;
+      policy = await _readSvgPolicy(bucket, url);
+      cancellation?.throwIfCancellationRequested();
+      // 图片与响应头分别原子落盘，崩溃或并发更新时可能读到不同版本。
+      // 元数据必须与字节匹配，才可复用有效期或发起条件请求。
+      if (policy?.contentHash != md5.convert(cached).toString()) policy = null;
+      // 登录、退出或会话轮换后不能沿用另一个身份的 ETag 和正文。
+      if (policy?.cookieKey != cookies?.cacheKey) policy = null;
+      if (!revalidate && policy?.isFresh(DateTime.now()) == true) return cached;
+    }
+
+    final requestKey = _requestKey(bucket, url);
+    final inflightKey = '$requestKey|${cookies?.cacheKey ?? 'unknown'}';
+    // read 的异步文件读取期间，另一请求可能刚完成下载并开始落盘。
+    final pending = _writes[requestKey];
+    if (!refresh &&
+        cached == null &&
+        pending != null &&
+        !_isSvg(url, pending.bytes)) {
+      return pending.bytes;
+    }
+    // 高优请求复用后台下载时仍需提升队列位置，而不是只复用 Future。
+    if (priority == DownloadPriority.high) bump(bucket, url);
+    var flight = _inflight[inflightKey];
+    if (flight == null || flight.cancellation.isCancelled) {
+      flight = _ImageFlight(url);
+      final created = flight;
+      _inflight[inflightKey] = created;
+      created.future =
+          _download(
+            bucket,
+            url,
+            cacheKey,
+            requestKey,
+            priority,
+            (received, total) {
+              created.received = received;
+              created.total = total;
+              for (final callback in List.of(created.progress)) {
+                callback(received, total);
+              }
+            },
+            created.cancellation,
+            cached: cached,
+            previousPolicy: policy,
+            cookies: cookies,
+          ).whenComplete(() {
+            created.completed = true;
+            if (identical(_inflight[inflightKey], created)) {
+              _inflight.remove(inflightKey);
+            }
+          });
+    }
+    return flight.join(cancellation, onProgress);
+  }
+
+  /// 按业务 bucket 分流下载通道，头像中走原生动图管线的类型另设组内上限。
+  /// 所有头像仍用同一缓存 bucket；静态头像最多 6，可能的动图最多 2，
+  /// 与 emoji 公平共享小图池。正文等 6 槽，贴纸原文件 3 槽。
+  /// 优先级与取消使用同一映射，避免请求与视野信号分配到不同队列。
   static DownloadChannel _channelOf(String bucket) => switch (bucket) {
     emojiBucket || avatarBucket => DownloadChannel.small,
     stickerOriginalBucket => DownloadChannel.sticker,
     _ => DownloadChannel.content,
   };
 
-  static void bump(String bucket, String url) {
-    DioHttpClient.bumpPending(_channelOf(bucket), url);
-  }
+  /// 视野优先级信号(Telegram bumpPriority 同款语义):
+  /// [bump] = 图片首帧 paint(真进视口)→ 排队中的请求插到高优队列;
+  /// [sink] = widget dispose(滚出视口)→ 沉回低优队尾给新视野让路。
+  /// 这里只调整排队优先级，在途 HTTP 不动。两者幂等。
+  static void bump(String bucket, String url) =>
+      DioHttpClient.bumpPending(_channelOf(bucket), url);
 
-  static void sink(String bucket, String url) {
-    DioHttpClient.sinkPending(_channelOf(bucket), url);
-  }
+  static void sink(String bucket, String url) =>
+      DioHttpClient.sinkPending(_channelOf(bucket), url);
 
-  static Future<Uint8List> _downloadObject(
+  static bool _isSvg(String url, Uint8List bytes) =>
+      httpUrlExtension(url, '') == 'svg' || SvgUtils.isSvgBytes(bytes);
+
+  static Future<Uint8List> _download(
     String bucket,
     String url,
+    String key,
+    String requestKey,
     DownloadPriority priority,
     void Function(int received, int? total)? onProgress,
-  ) async {
-    final bytes = await DioHttpClient().fetchBytes(
+    CancelToken cancellation, {
+    Uint8List? cached,
+    ImageHttpCachePolicy? previousPolicy,
+    SvgImageCookieSnapshot? cookies,
+  }) async {
+    final authGeneration = AuthSession().generation;
+    Headers? responseHeaders;
+    DateTime? receivedAt;
+    var notModified = false;
+    SvgImageCookieSnapshot? retryCookies;
+    final bytes = await (_testClient ?? DioHttpClient()).fetchBytes(
       Uri.parse(url),
       channel: _channelOf(bucket),
       smallGroup: bucket == avatarBucket
           ? (isNativeAnimatedUrl(url) ||
-                    (Uri.tryParse(url)?.path.toLowerCase().endsWith('.avif') ?? false)
+                    (Uri.tryParse(url)?.path.toLowerCase().endsWith('.avif') ??
+                        false)
                 ? 'animatedAvatar'
                 : 'avatar')
           : null,
       priority: priority,
       onProgress: onProgress,
+      cancellation: cancellation,
+      headers: {
+        ...?previousPolicy?.validationHeaders,
+        if (cached != null) 'Cache-Control': 'no-cache',
+      },
+      acceptNotModified: cached != null && previousPolicy != null,
+      svgCookies: cookies,
+      onHead: (status, headers) {
+        notModified = status == 304;
+        responseHeaders = headers;
+        receivedAt = DateTime.now();
+      },
+      onBytesReady: (bytes) async {
+        if (!AuthSession().isValid(authGeneration)) {
+          throw StateError('图片请求期间登录身份已变更');
+        }
+        if (notModified) bytes = cached!;
+        if (bytes.isEmpty) {
+          throw HttpException(
+            'BlobImageCache: empty body',
+            uri: Uri.parse(url),
+          );
+        }
+        // 登录/挑战页可能以 200 返回 HTML：既不落盘也不复用。
+        if (_isHtmlResponse(bytes)) return;
+        final isSvg = _isSvg(url, bytes);
+        if (isSvg && cookies == null) {
+          cookies = await SvgImageCookies.forRequest(Uri.parse(url));
+          // 无后缀 SVG 仅在首次发现且确有可用会话时补一次身份请求。
+          if (cookies!.header.isNotEmpty) {
+            retryCookies = cookies;
+            return;
+          }
+        }
+        if (isSvg && cookies?.header.isNotEmpty == true) {
+          responseHeaders!.set('cache-control', 'no-store');
+        }
+        final policy = isSvg
+            ? ImageHttpCachePolicy.fromResponse(
+                responseHeaders!,
+                receivedAt: receivedAt!,
+                previous: notModified ? previousPolicy : null,
+                contentHash: md5.convert(bytes).toString(),
+                cookieKey: cookies?.cacheKey,
+              )
+            : null;
+        // 校验后的内容不能被上一轮仍在写入的旧内容覆盖。
+        final pending = _writes[requestKey];
+        if (pending != null) await pending.completed;
+        bool isCurrent() =>
+            _clearingAll == 0 &&
+            AuthSession().isValid(authGeneration) &&
+            !_clearing.containsKey(bucket) &&
+            requestKey == _requestKey(bucket, url);
+        if (!isCurrent()) return;
+        if (policy != null) _rememberSvgPolicy(requestKey, policy);
+        if (policy?.noStore == true) {
+          final object = await _objectFileFor(url);
+          // 删除旧版曾落盘的动态快照；当前响应只交给请求者显示。
+          for (final stale in [object, File('${object.path}.http.json')]) {
+            try {
+              await stale.delete();
+            } on FileSystemException {
+              /* 缓存可不存在。 */
+            }
+          }
+          return;
+        }
+        await _writes.schedule(requestKey, bytes, () async {
+          await write(bucket, key, bytes, url: url);
+          if (policy != null) {
+            final object = await _objectFileFor(url);
+            final metadata = File('${object.path}.http.json');
+            final temporary = File('${metadata.path}.tmp');
+            await temporary.writeAsString(
+              jsonEncode(policy.toJson()),
+              flush: true,
+            );
+            await temporary.rename(metadata.path);
+          }
+        }, isCurrent: isCurrent);
+      },
     );
-    if (bytes.isEmpty || _isHtmlResponse(bytes)) {
+    if (retryCookies != null) {
+      return _download(
+        bucket,
+        url,
+        key,
+        requestKey,
+        priority,
+        onProgress,
+        cancellation,
+        cached: cached,
+        previousPolicy: previousPolicy,
+        cookies: retryCookies,
+      );
+    }
+    if (notModified) return cached!;
+    if (bytes.isEmpty) {
       throw HttpException(
-        'BlobImageCache: empty or HTML response',
+        'BlobImageCache: empty body for $url',
         uri: Uri.parse(url),
       );
     }
-    await _writeObject(url, bytes);
     return bytes;
   }
 
-  /// 需要 File 语义的调用方得到共享 object 文件，而不是 bucket 副本。
+  /// 读缓存，miss 则下载，返回**缓存文件**（需要 File 语义的调用方：
+  /// 贴纸 Rust 管线、保存/分享）。必须等原子落盘完成，不能返回不存在的文件。
   static Future<File> getFile(
     String bucket,
     String url, {
     String? cacheKey,
     void Function(int received, int? total)? onProgress,
   }) async {
-    await fetch(bucket, url, cacheKey: cacheKey, onProgress: onProgress);
-    return _objectFileFor(url);
+    final bytes = await fetch(
+      bucket,
+      url,
+      cacheKey: cacheKey,
+      onProgress: onProgress,
+    );
+    if (svgPolicy(bucket, url)?.noStore == true) {
+      // 用户主动保存/分享需要文件。另存一次性副本，后续展示仍请求原 URL。
+      final exportKey = '$url#export-${DateTime.now().microsecondsSinceEpoch}';
+      await write(bucket, exportKey, bytes);
+      final file = await _objectFileFor(exportKey);
+      if (!await file.exists()) {
+        throw FileSystemException('图片导出文件未写入', file.path);
+      }
+      return file;
+    }
+    final pending = _writes[_requestKey(bucket, url)];
+    if (pending != null) await pending.completed;
+    final file = await _objectFileFor(url);
+    if (!await file.exists()) {
+      throw FileSystemException('图片缓存文件未写入或已被清理', file.path);
+    }
+    return file;
   }
 
   /// 仅查缓存是否存在，不下载；命中时顺便确保当前逻辑引用存在。
@@ -495,6 +849,13 @@ class BlobImageCache {
     } catch (e) {
       debugPrint('[BlobImageCache] precache 失败 $url: $e');
     }
+  }
+
+  /// 节流 touch:更新 mtime 供 [sweep] 判活。fire-and-forget,失败无害
+  /// (最坏情况 = 常用文件被当旧文件删掉,下次重新下载)。
+  static void _touch(File file) {
+    if (!_touched.add(file.path)) return;
+    unawaited(file.setLastModified(DateTime.now()).catchError((Object _) {}));
   }
 
   /// 扫描并执行 bucket 保留期/容量策略，然后回收无引用共享对象。
@@ -612,7 +973,8 @@ class BlobImageCache {
                   (_isTempPath(entity.path) && age > const Duration(days: 1))) {
                 entity.deleteSync();
                 count++;
-              } else if (!_isTempPath(entity.path)) {
+              } else if (!_isTempPath(entity.path) &&
+                  !_isHttpPolicyFile(entity.path)) {
                 legacyAlive.add((
                   path: entity.path,
                   mtime: stat.modified,
@@ -682,11 +1044,17 @@ class BlobImageCache {
                 }
                 continue;
               }
+              // 响应头元数据跟着对象走，由对象回收时一并删除。
+              if (_isHttpPolicyFile(entity.path)) continue;
               final name = p.basename(entity.path);
               // 给“object 已落盘、ref 尚未写完”的极短窗口留 1 天保护。
               if (!liveTargets.contains(name) &&
                   age > const Duration(days: 1)) {
                 entity.deleteSync();
+                try {
+                  final metadata = File('${entity.path}.http.json');
+                  if (metadata.existsSync()) metadata.deleteSync();
+                } catch (_) {}
                 count++;
               }
             } catch (_) {}
@@ -721,15 +1089,19 @@ class BlobImageCache {
     if (candidates.isEmpty) return;
     final root = await _ensureRoot();
     final liveTargets = _readReferenceTargetsSync(
-      Directory('${root.path}/$referenceDirName'),
+      Directory('$root.path/$referenceDirName'),
     );
-    final protected = _inflight.keys.map(objectNameForUrl).toSet();
+    final protected = _inflight.values
+        .map((flight) => objectNameForUrl(flight.url))
+        .toSet();
 
     for (final target in candidates) {
       if (liveTargets.contains(target) || protected.contains(target)) continue;
       try {
-        final file = File('${root.path}/$objectDirName/$target');
+        final file = File('$root.path/$objectDirName/$target');
         if (await file.exists()) await file.delete();
+        final metadata = File('${file.path}.http.json');
+        if (await metadata.exists()) await metadata.delete();
       } catch (_) {}
     }
   }
@@ -739,31 +1111,54 @@ class BlobImageCache {
   /// 删除前收集它引用的 object，删除后只回收不再被其它 bucket 引用的
   /// 那部分，因此分类清理天然支持共享副本。
   static Future<void> clearBucket(String bucket) async {
-    final root = await _ensureRoot();
-    final refDir = Directory('${root.path}/$referenceDirName/$bucket');
-    final legacyDir = Directory('${root.path}/$bucket');
-    final candidates = _readReferenceTargetsSync(refDir);
-
+    _svgPolicies.removeWhere((key, _) => key.startsWith('$bucket|'));
+    _bucketGenerations.update(bucket, (n) => n + 1, ifAbsent: () => 1);
+    _clearing.update(bucket, (n) => n + 1, ifAbsent: () => 1);
     try {
-      if (await refDir.exists()) await refDir.delete(recursive: true);
-      if (await legacyDir.exists()) await legacyDir.delete(recursive: true);
-    } catch (e) {
-      debugPrint('[BlobImageCache] clearBucket $bucket 失败: $e');
+      await _writes.finishWhere((key) => key.startsWith('$bucket|'));
+      final root = await _ensureRoot();
+      final refDir = Directory('$root.path/$referenceDirName/$bucket');
+      final legacyDir = Directory('$root.path/$bucket');
+      final candidates = _readReferenceTargetsSync(refDir);
+
+      try {
+        if (await refDir.exists()) await refDir.delete(recursive: true);
+        if (await legacyDir.exists()) await legacyDir.delete(recursive: true);
+      } catch (e) {
+        debugPrint('[BlobImageCache] clearBucket $bucket 失败: $e');
+      }
+      _referenceTargets.removeWhere((path, _) => path.startsWith(refDir.path));
+      _touched.removeWhere((path) => path.startsWith(refDir.path));
+      await _deleteUnreferencedTargets(candidates);
+    } finally {
+      final remaining = _clearing[bucket]! - 1;
+      if (remaining == 0) {
+        _clearing.remove(bucket);
+      } else {
+        _clearing[bucket] = remaining;
+      }
     }
-    _referenceTargets.removeWhere((path, _) => path.startsWith(refDir.path));
-    await _deleteUnreferencedTargets(candidates);
   }
 
   /// 清空全部 blob 缓存。
   static Future<void> clearAll() async {
-    final root = await _ensureRoot();
+    _svgPolicies.clear();
+    _generation++;
+    _clearingAll++;
     try {
-      if (await root.exists()) await root.delete(recursive: true);
-      await root.create(recursive: true);
-    } catch (e) {
-      debugPrint('[BlobImageCache] clearAll 失败: $e');
+      await _writes.finishWhere((_) => true);
+      final root = await _ensureRoot();
+      try {
+        if (await root.exists()) await root.delete(recursive: true);
+        await root.create(recursive: true);
+      } catch (e) {
+        debugPrint('[BlobImageCache] clearAll 失败: $e');
+      }
+      _referenceTargets.clear();
+      _touched.clear();
+    } finally {
+      _clearingAll--;
     }
-    _referenceTargets.clear();
   }
 
   /// 获取共享缓存统计。目录扫描放 isolate，避免数据管理页打开时阻塞 UI。
@@ -795,6 +1190,7 @@ class BlobImageCache {
             final stat = entity.statSync();
             diskBytes += stat.size;
             if (_isTempPath(entity.path)) continue;
+            if (_isHttpPolicyFile(entity.path)) continue;
             final name = p.basename(entity.path);
             objectSizes[name] = stat.size;
             payloadBytes += stat.size;
@@ -852,6 +1248,7 @@ class BlobImageCache {
             final stat = entity.statSync();
             diskBytes += stat.size;
             if (_isTempPath(entity.path)) continue;
+            if (_isHttpPolicyFile(entity.path)) continue;
             payloadBytes += stat.size;
             logicalBytes += stat.size;
             objectCount++;
@@ -886,6 +1283,9 @@ class BlobImageCache {
 }
 
 /// [BlobImageCache] 的 ImageProvider 门面。
+///
+/// 解码走 [PaintingBinding.instantiateImageCodecWithSize] 标准回调 →
+/// 自动纳入解码闸门的尺寸分档(小图旁路 / 大图过闸)。
 @immutable
 class BlobImageProvider extends ImageProvider<BlobImageProvider> {
   const BlobImageProvider(
@@ -918,9 +1318,13 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
     BlobImageProvider key,
     ImageDecoderCallback decode,
   ) {
+    // chunkEvents 驱动 Image.loadingBuilder / LazyImage 的确定值进度环
+    // (与 CachedNetworkImageProvider 的 DownloadProgress 流同语义)。
     final chunkEvents = StreamController<ImageChunkEvent>();
-    return MultiFrameImageStreamCompleter(
-      codec: _loadAsync(key, decode, chunkEvents),
+    final cancellation = CancelToken();
+    return CancelableImageStreamCompleter(
+      cancellation: cancellation,
+      codec: _loadAsync(key, decode, chunkEvents, cancellation),
       chunkEvents: chunkEvents.stream,
       scale: key.scale,
       debugLabel: 'BlobImageProvider(${key.url})',
@@ -937,6 +1341,7 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
     BlobImageProvider key,
     ImageDecoderCallback decode,
     StreamController<ImageChunkEvent> chunkEvents,
+    CancelToken cancellation,
   ) async {
     try {
       var refresh = false;
@@ -948,6 +1353,7 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
             key.url,
             cacheKey: key.cacheKey,
             priority: key.priority,
+            cancellation: cancellation,
             fallbackUrl: key.fallbackUrl,
             refresh: refresh,
             onProgress: (received, total) {
@@ -960,9 +1366,26 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
               );
             },
           );
+          cancellation.throwIfCancellationRequested();
+          // SVG 不交给位图解码器；把本次响应交给嗅探兜底，no-store 也只下载一次。
+          if (SvgUtils.isSvgBytes(bytes)) throw SvgImageResponse(bytes);
+          // 内容其实是 AVIF(后缀不是 .avif 的地址也可能返回 AVIF):Android
+          // 上交给原生 libavif,不走会让 UI 线程等 IO 线程的系统解码器。
+          if (bytesLookLikeAvif(bytes) && AndroidAvifDecoder.isAvailable) {
+            final codec = await AndroidAvifDecoder.instantiateCodec(
+              bytes,
+              maxDim: AndroidAvifDecoder.maxDisplayDim,
+            );
+            if (codec != null) return codec;
+          }
           final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+          if (cancellation.isCancelled) {
+            buffer.dispose();
+            cancellation.throwIfCancellationRequested();
+          }
           return await decode(buffer);
         } catch (error) {
+          if (cancellation.isCancelled) rethrow;
           final status = error is HttpStatusException ? error.statusCode : null;
           if (key.bucket != BlobImageCache.avatarBucket ||
               attempt >= 1 ||
@@ -979,6 +1402,8 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
         }
       }
     } catch (e) {
+      // 失败结果不能留在 ImageCache,否则同 key 后续 Image 永久裂图
+      // (与 cached_image.dart 的 evict 兜底同语义)。
       scheduleMicrotask(() {
         PaintingBinding.instance.imageCache.evict(key);
       });
@@ -1005,4 +1430,57 @@ class BlobImageProvider extends ImageProvider<BlobImageProvider> {
   @override
   String toString() =>
       'BlobImageProvider("$url", bucket: $bucket, cacheKey: $cacheKey)';
+}
+
+/// 位图入口收到 SVG 时携带原始响应，供统一 SVG 渲染入口接管。
+class SvgImageResponse implements Exception {
+  const SvgImageResponse(this.bytes);
+  final Uint8List bytes;
+
+  @override
+  String toString() => '图片响应为 SVG，需要矢量渲染';
+}
+
+/// 每个调用者持有一个租约，取消一个调用者不影响其他视图/保存任务。
+class _ImageFlight {
+  _ImageFlight(this.url);
+
+  /// 该在途下载的 URL（不含 bucket）：清理引用时用于保护对应物理对象。
+  final String url;
+  final cancellation = CancelToken();
+  late Future<Uint8List> future;
+  final progress = <void Function(int, int?)>[];
+  int users = 0;
+  int received = 0;
+  int? total;
+  bool completed = false;
+
+  Future<Uint8List> join(
+    CancelToken? token,
+    void Function(int, int?)? callback,
+  ) async {
+    users++;
+    if (callback != null) progress.add(callback);
+    try {
+      if (token == null) return await future;
+      token.throwIfCancellationRequested();
+      return await Future.any([
+        future,
+        token.whenCancel.then<Uint8List>((error) => throw error),
+      ]);
+    } finally {
+      users--;
+      if (callback != null) progress.remove(callback);
+      final remaining = total == null ? null : total! - received;
+      // 接近 EOF 的小尾巴允许写入缓存，减少滚回重新下载；解码仍由消费者取消。
+      final nearlyDone =
+          remaining != null &&
+          remaining >= 0 &&
+          remaining <= 64 * 1024 &&
+          received > 0;
+      if (users == 0 && !completed && !nearlyDone) {
+        cancellation.cancel('No download consumers');
+      }
+    }
+  }
 }

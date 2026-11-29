@@ -52,6 +52,7 @@ import 'package:fluxdo_render/fluxdo_render.dart'
         CalloutKind,
         CodeBlockNode,
         PollNode,
+        VideoNode,
         EmojiRun,
         ImageRun,
         InlineNode,
@@ -132,6 +133,9 @@ import 'rich_editor_tools.dart';
 import 'html_to_markdown.dart';
 import 'local_date_edit_dialog.dart';
 import '../media_upload_helper.dart';
+import '../live_photo_upload.dart';
+import '../../media_player/live_photo.dart';
+import '../../../services/live_photo/live_photo_picker.dart';
 import '../../../services/toast_service.dart';
 import '../cursor_swipe_control.dart';
 import '../voice_recorder_sheet.dart';
@@ -157,6 +161,8 @@ NodeFactory buildComposerNodeFactory(
     mathBlockBuilder: callbacks.mathBlockBuilder,
     mathInlineBuilder: callbacks.mathInlineBuilder,
     svgBuilder: callbacks.svgBuilder,
+    videoBuilder: (context, node) =>
+        node.livePhoto ? callbacks.videoBuilder(context, node) : null,
     // poll 岛:generic 场景是静态预览卡(从 rawHtml 解选项/属性),
     // 编辑器里插入投票后所见即所发,而非「接入主项目」fallback 占位
     pollBuilder: callbacks.pollBuilder,
@@ -177,6 +183,7 @@ class _UploadNodeFactory extends NodeFactory {
     super.mathBlockBuilder,
     super.mathInlineBuilder,
     super.svgBuilder,
+    super.videoBuilder,
     super.pollBuilder,
   });
   final Widget? Function(BuildContext, BlockNode)? uploadBuilder;
@@ -640,7 +647,7 @@ class RichComposerEditorState extends State<RichComposerEditor> {
     }
     final session = _session!;
     final size = result.humanFilesize;
-    final fragment = task.isImage
+    final fragment = task.isImage && !_uploadMedia.containsKey(task.id)
         ? SemanticNode(
             'doc',
             content: [
@@ -1117,7 +1124,7 @@ class RichComposerEditorState extends State<RichComposerEditor> {
     // 只在「空 ↔ 非空」翻转时重建(hint 显隐依赖它);普通打字不 setState ——
     // FluxdoEditor 内部自己监听 state 重建,整个 composer 跟着每字全量
     // rebuild 是纯浪费(打字卡顿嫌疑之一)。
-    final empty = _computeIsEmpty();
+    final empty = _editor?.isEmptyDocument ?? true;
     if (empty != _lastIsEmpty && mounted) {
       setState(() => _lastIsEmpty = empty);
     }
@@ -1147,17 +1154,6 @@ class RichComposerEditorState extends State<RichComposerEditor> {
       _updateMentionQuery();
       _updateEmojiQuery();
     }
-  }
-
-  bool _computeIsEmpty() {
-    final editor = _editor;
-    if (editor == null) return true;
-    if (editor.blocks.length != 1) return false;
-    final b = editor.blocks.first;
-    if (b is! TextBlock) return false;
-    // 空文档判定含块类型:'- ' 转成空列表项/'# ' 转成空标题/包了容器
-    // 都不算空 —— 否则 hint 与列表圆点/标题光标叠画(实测截图)。
-    return b.content.length == 0 && b.isParagraph && b.containers.isEmpty;
   }
 
   /// 导入期间尚未产生编辑，关闭可沿用原文；已有文档必须先回写最新内容。
@@ -2436,9 +2432,10 @@ class RichComposerEditorState extends State<RichComposerEditor> {
       return;
     }
     final bookmark = InsertionBookmark(editor);
+    setState(() => _uploadingCount++);
     if (gridId != null) setState(() => _addingImageGrids.add(gridId));
     try {
-      final images = await ImagePicker().pickMultiImage();
+      final images = await LivePhotoPicker.pickImages();
       if (images.isEmpty || !mounted || !identical(editor, _editor)) return;
       for (final img in images) {
         if (!mounted || !identical(editor, _editor)) return;
@@ -2446,6 +2443,8 @@ class RichComposerEditorState extends State<RichComposerEditor> {
           context,
           imagePath: img.path,
           imageName: img.name,
+          motionPath: img.motionPath,
+          allowMotion: gridId == null,
         );
         if (confirmed == null) continue;
         if (!mounted || !identical(editor, _editor)) return;
@@ -2454,11 +2453,17 @@ class RichComposerEditorState extends State<RichComposerEditor> {
           return;
         }
         if (!bookmark.valid) return;
+        final live = confirmed.motionPath == null
+            ? null
+            : await prepareLivePhotoUpload(context, confirmed);
+        if (!mounted || !identical(editor, _editor) || !bookmark.valid) return;
+        if (confirmed.motionPath != null && live == null) continue;
         _queueUpload(
           confirmed.path,
           confirmed.originalName,
           image: true,
           gridId: gridId,
+          media: live,
           insertionSelection: bookmark.selection,
         );
         bookmark.moveTo(editor.selection);
@@ -2467,6 +2472,7 @@ class RichComposerEditorState extends State<RichComposerEditor> {
       AppErrorHandler.handleUnexpected(e, s);
     } finally {
       bookmark.dispose();
+      if (mounted) setState(() => _uploadingCount--);
       if (mounted && gridId != null) {
         setState(() => _addingImageGrids.remove(gridId));
       }
@@ -2834,9 +2840,19 @@ class RichComposerEditorState extends State<RichComposerEditor> {
     return true;
   }
 
-  Future<void> _editIsland(IslandBlock island) async {
+  Future<void> _editIsland(IslandBlock island, {bool preview = false}) async {
     final editor = _editor;
     if (editor == null) return;
+
+    final media = island.node;
+    if (preview && media is VideoNode && media.livePhoto && media.poster != null) {
+      await LivePhoto.openViewer(
+        context,
+        poster: media.poster!,
+        motion: media.src,
+      );
+      return;
+    }
 
     final islandSelection = EditorSelection(
       base: EditorPosition(blockId: island.id, offset: 0),
@@ -3936,7 +3952,7 @@ class RichComposerEditorState extends State<RichComposerEditor> {
       );
     }
 
-    final isEmpty = _lastIsEmpty = _computeIsEmpty();
+    final isEmpty = _lastIsEmpty = editor.isEmptyDocument;
 
     return ComposerEditorLayout(
       onResumeKeyboard: resumeEditing,
@@ -4129,7 +4145,8 @@ class RichComposerEditorState extends State<RichComposerEditor> {
                                             semanticRichPasteInserter:
                                                 _importRichPaste,
                                             // 双击岛 → 源码编辑对话框
-                                            onIslandEditRequest: _editIsland,
+                                            onIslandEditRequest: (island) =>
+                                                _editIsland(island, preview: true),
                                             // 点 details/callout 壳标题 → 原位改标题
                                             onContainerTitleEdit:
                                                 _editContainerTitle,
@@ -4854,11 +4871,8 @@ class _MarkdownInputDialogState extends State<_MarkdownInputDialog> {
           autofocus: true,
           maxLines: 10,
           style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-          decoration: InputDecoration(
+          decoration: const InputDecoration(
             hintText: '任意 Discourse markdown/bbcode…',
-            border: OutlineInputBorder(
-              borderRadius: context.shapes.borderRadius(4),
-            ),
           ),
         ),
       ),
@@ -4908,11 +4922,6 @@ class _SingleLineInputDialogState extends State<_SingleLineInputDialog> {
       content: TextField(
         controller: _controller,
         autofocus: true,
-        decoration: InputDecoration(
-          border: OutlineInputBorder(
-            borderRadius: context.shapes.borderRadius(4),
-          ),
-        ),
         onSubmitted: (v) => Navigator.pop(context, v),
       ),
       actions: [

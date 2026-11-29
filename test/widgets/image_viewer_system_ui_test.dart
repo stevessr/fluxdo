@@ -7,11 +7,15 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fluxdo/l10n/s.dart';
 import 'package:fluxdo/pages/image_viewer_page.dart';
+import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/services/discourse_cache_manager.dart';
+import 'package:fluxdo/services/local_notification_service.dart' show navigatorKey;
 import 'package:fluxdo/utils/platform_utils.dart';
 import 'package:fluxdo/widgets/common/hero_image.dart';
 import 'package:fluxdo/widgets/layout/immersive_insets_hold.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   final imageBytes = base64Decode(
@@ -51,23 +55,39 @@ void main() {
       );
     });
 
-    navigator = GlobalKey<NavigatorState>();
+    navigator = navigatorKey;
     late BuildContext homeContext;
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
     await tester.pumpWidget(
       ProviderScope(
-        child: MaterialApp(
-          navigatorKey: navigator,
-          builder: (context, child) => ImmersiveInsetsHoldScope(child: child!),
-          home: Builder(
-            builder: (context) {
-              homeContext = context;
-              return Scaffold(body: homeBody);
-            },
+        overrides: [sharedPreferencesProvider.overrideWithValue(prefs)],
+        child: TranslationProvider(
+          child: MaterialApp(
+            navigatorKey: navigator,
+            builder: (context, child) => ImmersiveInsetsHoldScope(child: child!),
+            home: Builder(
+              builder: (context) {
+                homeContext = context;
+                return Scaffold(body: homeBody);
+              },
+            ),
           ),
         ),
       ),
     );
     if (open == null) {
+      await tester.runAsync(
+        () => precacheImage(
+          ResizeImage(
+            MemoryImage(imageBytes),
+            width: 2400,
+            height: 2400,
+            policy: ResizeImagePolicy.fit,
+          ),
+          homeContext,
+        ),
+      );
       ImageViewerPage.openBytes(homeContext, imageBytes);
     } else {
       await open(homeContext);
@@ -181,7 +201,7 @@ void main() {
     expect(systemUiCalls, isEmpty, reason: '未隐藏过系统栏，退场不能触发安全区变化');
   });
 
-  testWidgets('从顶部渐变的空白处点按也能收起工具栏', (tester) async {
+  testWidgets('从顶部工具栏的空白处点按也能收起工具栏', (tester) async {
     await openViewer(tester);
     await toggleControls(tester, at: const Offset(200, 75));
     expect(systemUiCalls.map((call) => call.arguments), [
@@ -454,5 +474,85 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(ImageViewerPage), findsNothing);
     expectSingleRestore();
+  });
+
+  testWidgets('移动端状态栏保护渐隐随系统栏显隐和下拉淡出，不影响点击穿透', (tester) async {
+    await openViewer(tester);
+    final scrim = find.byKey(const Key('image_viewer_status_bar_scrim'));
+    expect(scrim, findsOneWidget);
+
+    final rect = tester.getRect(scrim);
+    expect(rect.top, 0);
+    expect(rect.height, closeTo(24 + 32, 0.01));
+    expect(controlsOpacity(tester, scrim), 1);
+
+    // 下拉关闭过程中随页面透明度同步淡出。
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester.widget<GestureImageView>(
+      find.byType(GestureImageView),
+    );
+    slide.slide(const Offset(0, 80), controller: image.controller);
+    await tester.pump();
+    expect(controlsOpacity(tester, scrim), closeTo(1 - 80 / 800, 0.001));
+    slide.endSlide(ScaleEndDetails());
+    await tester.pumpAndSettle();
+    expect(controlsOpacity(tester, scrim), 1);
+
+    // 点击渐隐区内部应正常穿透触发沉浸隐藏，渐隐层同步淡出。
+    await toggleControls(tester, at: const Offset(200, 18));
+    expect(controlsOpacity(tester, scrim), 0);
+    expect(systemUiCalls.last.arguments, 'SystemUiMode.immersiveSticky');
+
+    // 再次单击恢复显示系统栏与状态栏保护渐隐。
+    await toggleControls(tester);
+    expect(controlsOpacity(tester, scrim), 1);
+  });
+
+  testWidgets('退场黑底淡出与下拉露底页时提前撤掉查看器浅色状态栏覆盖，取消下拉后恢复', (
+    tester,
+  ) async {
+    await openViewer(tester);
+
+    bool hasViewerLightStatusBar() => tester
+        .widgetList<AnnotatedRegion<SystemUiOverlayStyle>>(
+          find.descendant(
+            of: find.byType(ImageViewerPage),
+            matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>),
+          ),
+        )
+        .any((r) => r.value.statusBarIconBrightness == Brightness.light);
+
+    expect(hasViewerLightStatusBar(), isTrue);
+
+    // 1. 下拉超过半透明阈值后撤掉状态栏覆盖，反向甩回取消下拉后恢复。
+    final slide = tester.state<ExtendedImageSlidePageState>(
+      find.byType(ExtendedImageSlidePage),
+    );
+    final image = tester.widget<GestureImageView>(
+      find.byType(GestureImageView),
+    );
+    slide.slide(const Offset(0, 460), controller: image.controller);
+    await tester.pump();
+    expect(hasViewerLightStatusBar(), isFalse);
+
+    // 反向甩回（惯性投影回落阈值内），触发回弹取消关闭而非 pop。
+    slide.endSlide(
+      ScaleEndDetails(velocity: const Velocity(pixelsPerSecond: Offset(0, -2600))),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expect(hasViewerLightStatusBar(), isTrue);
+
+    // 2. pop 退场进行到黑底淡出阶段时，提前让渡状态栏样式给底页。
+    navigator.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(find.byType(ImageViewerPage), findsOneWidget);
+    expect(hasViewerLightStatusBar(), isFalse);
+
+    await tester.pumpAndSettle();
+    expect(find.byType(ImageViewerPage), findsNothing);
   });
 }

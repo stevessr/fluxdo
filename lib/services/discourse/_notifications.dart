@@ -13,18 +13,25 @@ mixin _NotificationsMixin on _DiscourseServiceBase {
     int limit = 30,
     bool silent = false,
     bool? bumpLastSeenReviewable,
+    bool allowCoalescing = false,
   }) async {
     final selectedTypes = filterByTypes ?? types;
     final categorized = selectedTypes != null && selectedTypes.isNotEmpty;
     final effectiveSilent = silent || categorized;
     final bumpReviewable = bumpLastSeenReviewable ?? !effectiveSilent;
-    final response = await _dio.get('/notifications', queryParameters: {
-      'recent': true,
-      'limit': limit,
-      if (bumpReviewable) 'bump_last_seen_reviewable': true,
-      if (categorized) 'filter_by_types': selectedTypes.join(','),
-      if (effectiveSilent) 'silent': true,
-    });
+    final response = await _dio.get(
+      '/notifications',
+      queryParameters: {
+        'recent': true,
+        'limit': limit,
+        if (bumpReviewable) 'bump_last_seen_reviewable': true,
+        if (categorized) 'filter_by_types': selectedTypes.join(','),
+        if (effectiveSilent) 'silent': true,
+      },
+      options: allowCoalescing
+          ? Options(extra: const {FluxRequestKeys.allowCoalescing: true})
+          : null,
+    );
     return NotificationListResponse.fromJson(response.data);
   }
 
@@ -35,10 +42,9 @@ mixin _NotificationsMixin on _DiscourseServiceBase {
   Future<NotificationListResponse> getNotifications({
     int? offset,
     String? filter,
+    bool allowCoalescing = false,
   }) async {
-    final queryParams = <String, dynamic>{
-      'limit': 60,
-    };
+    final queryParams = <String, dynamic>{'limit': 60};
     if (offset != null) {
       queryParams['offset'] = offset;
     }
@@ -49,6 +55,9 @@ mixin _NotificationsMixin on _DiscourseServiceBase {
     final response = await _dio.get(
       '/notifications',
       queryParameters: queryParams,
+      options: allowCoalescing
+          ? Options(extra: const {FluxRequestKeys.allowCoalescing: true})
+          : null,
     );
     return NotificationListResponse.fromJson(response.data);
   }

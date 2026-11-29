@@ -16,6 +16,7 @@ void handleTopicDetailMoreMenuSelection(
   void Function()? onAddToBoard,
   required void Function() onFilter,
   required void Function() onReadingSettings,
+  void Function()? onReaderMode,
   void Function()? onShowMembers,
   void Function()? onToggleArchiveMessage,
 }) {
@@ -73,6 +74,9 @@ void handleTopicDetailMoreMenuSelection(
       return;
     case 'reading_settings':
       onReadingSettings();
+      return;
+    case 'reader_mode':
+      onReaderMode?.call();
       return;
   }
 }

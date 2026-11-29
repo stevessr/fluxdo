@@ -43,6 +43,7 @@ class TopicReadingRail extends StatefulWidget {
     this.nextRootListenable,
     this.returnButton,
     this.jumpHistory,
+    this.onOpenReaderMode,
   });
 
   /// 栏宽（不含与帖子列的间距）
@@ -74,6 +75,7 @@ class TopicReadingRail extends StatefulWidget {
   final ValueListenable<VoidCallback?>? nextRootListenable;
   final Widget? returnButton;
   final TopicJumpHistory? jumpHistory;
+  final VoidCallback? onOpenReaderMode;
 
   @override
   State<TopicReadingRail> createState() => _TopicReadingRailState();
@@ -108,23 +110,38 @@ class _TopicReadingRailState extends State<TopicReadingRail> {
         if (!TopicReadingRail._builtIn.contains(action)) action,
     ];
 
-    final tools = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (widget.returnButton != null && widget.jumpHistory != null)
-          ListenableBuilder(
-            listenable: widget.jumpHistory!,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: widget.returnButton,
-            ),
-            builder: (context, child) => Padding(
+    Widget? buildReturnEntry({double top = 0, double bottom = 0}) {
+      if (widget.returnButton == null || widget.jumpHistory == null) {
+        return null;
+      }
+      return ListenableBuilder(
+        listenable: widget.jumpHistory!,
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: widget.returnButton,
+        ),
+        builder: (context, child) {
+          final hasTarget = widget.jumpHistory!.target != null;
+          return AnimatedSize(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topLeft,
+            child: Padding(
               padding: EdgeInsets.only(
-                bottom: widget.jumpHistory!.target == null ? 0 : 16,
+                top: hasTarget ? top : 0,
+                bottom: hasTarget ? bottom : 0,
               ),
               child: child,
             ),
-          ),
+          );
+        },
+      );
+    }
+
+    final tools = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!showsProgress) ?buildReturnEntry(bottom: 8),
         TopicReplyEntry(
           state: widget.replyEntryState,
           draftListenable: widget.replyDraftListenable,
@@ -135,6 +152,29 @@ class _TopicReadingRailState extends State<TopicReadingRail> {
           alignment: Alignment.centerLeft,
           child: TopicFilterButton(controls: widget.filter, showLabel: true),
         ),
+        if (widget.onOpenReaderMode != null) ...[
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              key: const ValueKey('reading_rail_reader_mode'),
+              onPressed: widget.onOpenReaderMode,
+              style: TextButton.styleFrom(
+                foregroundColor: theme.colorScheme.onSurfaceVariant,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                visualDensity: VisualDensity.compact,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: context.shapes.borderRadius(10),
+                ),
+              ),
+              icon: const Icon(Symbols.menu_book_rounded, size: 18),
+              label: Text(context.l10n.topicDetail_readerMode),
+            ),
+          ),
+        ],
         if (widget.nextRootListenable != null)
           ValueListenableBuilder<VoidCallback?>(
             valueListenable: widget.nextRootListenable!,
@@ -224,6 +264,7 @@ class _TopicReadingRailState extends State<TopicReadingRail> {
                     totalCount: widget.totalCount,
                     infoSource: widget.infoSource,
                   ),
+                  ?buildReturnEntry(top: 6),
                   const SizedBox(height: 16),
                   tools,
                 ],

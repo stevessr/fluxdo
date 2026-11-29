@@ -205,7 +205,6 @@
   "webviewAdapter_disabledDesc": "使用设备浏览器内核处理主站请求和信任等级查询",
   "webviewAdapter_enabledDesc": "主站 API、主站图片及信任等级查询通过浏览器发送",
   "webviewAdapter_hint": "信任等级查询的登录跳转全程使用浏览器。消息推送、其他域名及不支持的请求仍使用网络核心或应急通道。",
-
   "webviewAdapter_title": "WebView 网络引擎",
   "networkSettings_upload": "文件上传",
   "networkSettings_forceDisableMultipart": "强制关闭分片上传",
@@ -276,5 +275,15 @@
   "vpnBypass_transportWifi": "Wi‑Fi",
   "vpnBypass_transportEthernet": "以太网",
   "vpnBypass_transportCellular": "移动网络",
-  "vpnBypass_transportOther": "物理网络"
+  "vpnBypass_transportOther": "物理网络",
+  "webviewAdapter_autoFallbackTitle": "验证无效时自动切换兼容模式",
+  "webviewAdapter_autoFallbackDesc": "安全验证完成但原生网络仍被拦截时，自动在本次会话切换到 WebView 兼容模式",
+  "webviewAdapter_siteTunnelTitle": "对齐主站传输协议",
+  "webviewAdapter_siteTunnelDesc": "仅将主站 HTTPS 经本地 TCP 隧道转发（不解密 TLS），使 WebView 与网络核心统一使用 HTTP/2，缓解部分代理节点过盾后仍被拦截",
+  "webviewAdapter_siteTunnelUnsupported": "当前系统 WebView 版本不支持按域名代理，无法开启协议对齐",
+  "networkCore_forceHttp3Section": "传输协议",
+  "networkCore_forceHttp3Title": "无模板时强制开启 HTTP/3",
+  "networkCore_forceHttp3Desc": "未采集到 H3 模板时，仍允许网络核心使用默认 QUIC 参数尝试 HTTP/3（与主站协议对齐互斥，可能影响风控表现）",
+  "networkCore_forceHttp3MutualExclusiveTip": "已强制开启 HTTP/3，并自动关闭主站协议对齐",
+  "webviewAdapter_siteTunnelMutualExclusiveTip": "已开启主站协议对齐，并自动关闭强制 HTTP/3"
 }

@@ -1,6 +1,6 @@
-import 'package:common_ui/common_ui.dart' show UiShapesContext;
 import 'package:material_ui/material_ui.dart';
-import 'package:common_ui/common_ui.dart' show showInteractionDialog;
+import 'package:common_ui/common_ui.dart'
+    show showInteractionDialog, UiShapesContext;
 import 'package:flutter/services.dart';
 
 /// Discourse 支持的非 WebAuthn 二步验证方式。

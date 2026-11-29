@@ -31,7 +31,7 @@ import android.webkit.WebView
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
@@ -39,7 +39,7 @@ import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
-open class MainActivity : FlutterActivity() {
+open class MainActivity : FlutterFragmentActivity() {
 
     companion object {
         private const val TAG = "AppLink"
@@ -417,6 +417,9 @@ open class MainActivity : FlutterActivity() {
         publicFileChannel = PublicFileChannel(this).also {
             it.register(flutterEngine.dartExecutor.binaryMessenger)
         }
+        // 原生插件框架的文件通道与 Android 网络路由通道。
+        PluginFileChannel.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        NetworkRouteChannel.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         picoVrChannel?.dispose()
         picoVrChannel = PicoVrChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         // Android 11+ messaging shortcuts provide sender avatars for notifications.
@@ -424,6 +427,27 @@ open class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "openDefaultLinkSettings" -> result.success(openDefaultLinkSettings())
+                "openNotificationSettings" -> {
+                    try {
+                        val intent = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                            if (manager.areNotificationsEnabled() && manager.getNotificationChannel("metaverse_plugins") != null) {
+                                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                    .putExtra(Settings.EXTRA_CHANNEL_ID, "metaverse_plugins")
+                            } else {
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            }
+                        } else {
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
                 "openInBrowser" -> {
                     val url = call.argument<String>("url")
                     if (url != null) {
@@ -1011,7 +1035,9 @@ open class MainActivity : FlutterActivity() {
                                     var isHttpOnly: Boolean? = null
                                     var expiresMillis: Long? = null
                                     var sameSite: String? = null
-                                    var isPartitioned: Boolean? = null
+                                    // GET_COOKIE_INFO 返回完整属性；缺少 Partitioned 即明确非分区。
+                                    // 旧 WebView 的 name/value 回退仍不提供此字段。
+                                    var isPartitioned = false
 
                                     fun parseExpires(value: String): Long? {
                                         val patterns = listOf(

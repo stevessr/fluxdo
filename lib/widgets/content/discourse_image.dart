@@ -4,6 +4,7 @@ import 'package:app_icons/app_icons.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 
 import 'discourse_html_content/image_utils.dart';
+import '../../services/blob_image_cache.dart';
 import '../../services/discourse_cache_manager.dart';
 import '../../services/image_decode_spec_memo.dart';
 import '../../pages/image_viewer_page.dart';
@@ -117,9 +118,7 @@ class _DiscourseImageState extends State<DiscourseImage> {
 
   bool get _isSvg {
     if (_resolvedUrl == null) return false;
-    final uri = Uri.tryParse(_resolvedUrl!);
-    if (uri == null) return false;
-    return uri.path.toLowerCase().endsWith('.svg');
+    return DiscourseSvgView.isKnownSvg(_resolvedUrl!);
   }
 
   @override
@@ -150,7 +149,7 @@ class _DiscourseImageState extends State<DiscourseImage> {
       imageWidget = HeroImage(
         heroTag: widget.heroTag!,
         style: _viewerStyle,
-        flightImage: _resolvedUrl != null
+        flightImage: _resolvedUrl != null && !_isSvg
             ? ImageDecodeSpecMemo.peek(_resolvedUrl!)
             : null,
         onTap: widget.enableLightbox && !_isSvg ? _openLightbox : null,
@@ -235,6 +234,7 @@ class _DiscourseImageState extends State<DiscourseImage> {
       // 嗅探转入统一 SVG 管线;非 SVG 才显示破图。
       errorBuilder: (context, error, stack) => SvgSniffFallback(
         url: _resolvedUrl!,
+        initialBytes: error is SvgImageResponse ? error.bytes : null,
         width: widget.width,
         height: widget.height,
         fit: widget.fit,

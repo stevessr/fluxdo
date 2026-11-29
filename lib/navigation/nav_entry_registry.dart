@@ -9,6 +9,7 @@ import '../pages/ai_bot_conversations_page.dart';
 import '../pages/site_info_page.dart';
 import '../pages/bookmarks_page.dart';
 import '../pages/boards_page.dart';
+import '../pages/metaverse_page.dart';
 import '../pages/browsing_history_page.dart';
 import '../pages/community_events_page.dart';
 import '../pages/drafts_page.dart';
@@ -98,6 +99,15 @@ class NavEntryRegistry {
         pageBuilder: (ctx, isActive) => PrivateMessagesPage(isActive: isActive),
         defaultInBottomNav: false,
         requiresLogin: true,
+      ),
+      NavEntry(
+        id: NavEntryIds.metaverse,
+        kind: NavEntryKind.page,
+        iconData: Symbols.public_rounded,
+        selectedIconData: Symbols.public_rounded,
+        label: (ctx) => ctx.l10n.metaverse_title,
+        lazy: true,
+        pageBuilder: (ctx, active) => const MetaversePage(workspace: true),
       ),
       NavEntry(
         id: NavEntryIds.profile,
@@ -234,6 +244,7 @@ class NavEntryRegistry {
 
   /// 根据用户登录状态过滤可用 entry
   static bool isAvailable(NavEntry entry, User? user) {
+    if (!entry.available) return false;
     if (!entry.requiresLogin) return true;
     return user != null;
   }

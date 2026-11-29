@@ -14,6 +14,8 @@ import 'app_bottom_sheet.dart';
 import 'image_lift_menu.dart';
 import '../../utils/quote_builder.dart';
 import '../content/discourse_html_content/image_utils.dart';
+import '../content/image_refresh_scope.dart';
+import '../content/svg_view.dart';
 
 import 'package:common_ui/common_ui.dart';
 
@@ -45,6 +47,10 @@ class ImageContextMenu {
     void Function(String quote, Post post)? onQuoteImage,
     Offset? position,
     VoidCallback? onClose,
+    VoidCallback? onEdit,
+    VoidCallback? onRecognize,
+    VoidCallback? onTranslate,
+    String? editLabel,
     // 引用/复制引用用的 markdown(理想情况是 `![alt](upload://sha1.ext)`,
     // 对齐 Web 端「复制引用」原样保留图片格式的行为)。为 null 时(如
     // cooked 里找不到匹配 img)降级用 `![image](CDN 完整 URL)`。
@@ -69,6 +75,10 @@ class ImageContextMenu {
       heroTag: heroTag,
       fileName: fileName,
       onClose: onClose,
+      onEdit: onEdit,
+      onRecognize: onRecognize,
+      onTranslate: onTranslate,
+      editLabel: editLabel,
     );
 
     final press = position != null
@@ -78,9 +88,17 @@ class ImageContextMenu {
       final previewTap =
           lift.onPreviewTap ??
           actions.where((action) => action.id == 'viewFull').firstOrNull?.run;
+      final svgSession = SvgPresentationScope.of(lift.sourceContext);
+      final svgRevision = SvgPresentationScope.revisionOf(lift.sourceContext);
       final opened = ImageLiftMenu.show(
         context: lift.sourceContext,
-        previewBuilder: lift.previewBuilder,
+        previewBuilder: (context) => SvgPresentationScope(
+          session: svgSession,
+          revision: svgRevision,
+          child: DiscourseSvgView.isKnownSvg(imageUrl)
+              ? DiscourseSvgView(url: imageUrl)
+              : Builder(builder: lift.previewBuilder),
+        ),
         sourceRadius: lift.sourceRadius,
         onPreviewTap: previewTap,
         press: press,
@@ -136,8 +154,33 @@ class ImageContextMenu {
     String? heroTag,
     String? fileName,
     VoidCallback? onClose,
+    VoidCallback? onEdit,
+    VoidCallback? onRecognize,
+    VoidCallback? onTranslate,
+    String? editLabel,
   }) {
     return [
+      if (onEdit != null)
+        _ImageAction(
+          'edit',
+          Symbols.edit_rounded,
+          editLabel ?? S.current.imageUpload_editImage,
+          onEdit,
+        ),
+      if (onRecognize != null)
+        _ImageAction(
+          'recognize',
+          Symbols.document_scanner_rounded,
+          S.current.imageViewer_recognizeText,
+          onRecognize,
+        ),
+      if (onTranslate != null)
+        _ImageAction(
+          'translate',
+          Symbols.translate_rounded,
+          S.current.imageViewer_translateImage,
+          onTranslate,
+        ),
       if (showViewFullImage)
         _ImageAction(
           'viewFull',

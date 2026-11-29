@@ -23,6 +23,7 @@ import 'message_bus/topic_tracking_providers.dart';
 import 'ldc_providers.dart';
 import 'chat_providers.dart';
 import 'cdk_providers.dart';
+import '../modules/metaverse/plugin/providers/metaverse_plugin_providers.dart';
 
 class AppStateRefresher {
   AppStateRefresher._();
@@ -111,6 +112,7 @@ class AppStateRefresher {
     container.read(activeCategorySlugsProvider.notifier).reset();
     await container.read(ldcUserInfoProvider.notifier).disable();
     await container.read(cdkUserInfoProvider.notifier).disable();
+    await container.read(metaversePluginsProvider.notifier).signOutAll();
   }
 
   /// 多账号切换后调用：清掉与「上一个账号」绑定的本地缓存并整体刷新。

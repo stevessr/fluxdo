@@ -53,6 +53,7 @@ import 'services/toast_service.dart';
 import 'l10n/s.dart';
 
 import 'services/network/doh/network_settings_service.dart';
+import 'services/network/network_lifecycle_coordinator.dart';
 import 'services/network/proxy/proxy_settings_service.dart';
 import 'services/network/rhttp/rhttp_settings_service.dart';
 import 'services/network/webview/webview_adapter_settings_service.dart';
@@ -85,6 +86,7 @@ import 'services/clipboard_topic_link_service.dart';
 import 'pages/webview_page.dart';
 import 'utils/link_launcher.dart';
 import 'services/deep_link_service.dart';
+import 'modules/metaverse/plugin/metaverse_plugin_file_service.dart';
 import 'services/pico_vr_service.dart';
 import 'pages/topic_detail_page/topic_detail_page.dart';
 import 'services/windows_protocol_registrar_stub.dart'
@@ -158,6 +160,13 @@ import 'services/navigation/keyboard_focus_guard.dart';
 import 'navigation/nav_action_bus.dart';
 import 'navigation/nav_entry.dart';
 import 'navigation/nav_entry_registry.dart';
+import 'navigation/nav_entries_provider.dart';
+import 'modules/metaverse/plugin/providers/metaverse_plugin_providers.dart'
+    show metaverseTaskDriverProvider;
+import 'modules/metaverse/metaverse_link_router.dart'
+    show metaverseLinkDefaultsProvider;
+import 'modules/metaverse/market/metaverse_update_provider.dart';
+import 'navigation/navigation_activity_scope.dart';
 import 'providers/read_later_provider.dart';
 import 'providers/shortcut_provider.dart';
 import 'widgets/keyboard_shortcut_handler.dart';
@@ -188,13 +197,18 @@ Future<void> androidMiniAppWindowMain() async {
   await miniAppWindowMain();
 }
 
-Future<void> main() async {
+// 桌面窗口恢复仍与 WindowStateService 共用 window_manager 的兼容接口。
+// ignore: deprecated_member_use
+final _desktopWindowManager = windowManager;
+
+Future<void> main(List<String> arguments) async {
   // 自定义 binding:接管标准图片解码入口,全局限制解码并发(= 限制
   // Impeller 纹理上传并发,图密话题快滚 raster 尖峰的对症闸门,
   // 见 image_decode_gate.dart)。
   FluxdoWidgetsBinding.ensureInitialized();
   // 子引擎只启动完整的微应用运行页，不重复启动消息总线、通知和网络核心。
   if (await startMiniAppWindow()) return;
+  MetaversePluginFileService.instance.initialize(arguments);
 
   // just_audio 不自带 Windows/Linux 实现,必须在创建 AudioPlayer 前注册
   // 后端,否则会落回不存在的 MethodChannel 实现。两平台后端不同:
@@ -318,7 +332,7 @@ Future<void> main() async {
   ];
   // 桌面平台初始化 window_manager 和 flutter_acrylic
   if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-    futures.add(windowManager.ensureInitialized());
+    futures.add(_desktopWindowManager.ensureInitialized());
     futures.add(acrylic.Window.initialize());
   }
   final results = await Future.wait(futures);
@@ -352,15 +366,23 @@ Future<void> main() async {
           ? acrylic.WindowEffect.mica
           : acrylic.WindowEffect.disabled,
     );
-    final isVisible = await windowManager.isVisible();
-    await windowManager.setPreventClose(true);
+    final isVisible = await _desktopWindowManager.isVisible();
+    await _desktopWindowManager.setPreventClose(true);
     // 立即开始监听窗口事件，确保在 OnboardingPage/PreheatGate 等
     // MainPage 尚未挂载的阶段也能正常响应窗口关闭
     WindowStateService.instance.startListening();
     if (isVisible) {
-      await WindowStateService.instance.attach(prefs);
+      // 窗口已可见（热重启，或原生隐藏启动未生效的兜底路径）：
+      // macOS 走 restore() 读取并应用保存的窗口状态——attach() 只刷新
+      // 最大化缓存不读状态文件，曾导致 macOS 冷启动永远回到 XIB 默认
+      // 位置；Windows/Linux 可见说明状态已恢复过，attach 即可。
+      if (Platform.isMacOS) {
+        await WindowStateService.instance.restore(prefs);
+      } else {
+        await WindowStateService.instance.attach(prefs);
+      }
       if (Platform.isLinux) {
-        await windowManager.focus();
+        await _desktopWindowManager.focus();
       }
     } else {
       // 冷启动：窗口保持隐藏，推迟到 Flutter 首帧光栅化后再恢复位置并显示，
@@ -371,10 +393,10 @@ Future<void> main() async {
           WidgetsBinding.instance.waitUntilFirstFrameRasterized,
           Future.delayed(const Duration(seconds: 3)),
         ]);
-        await windowManager.waitUntilReadyToShow(null, () async {
+        await _desktopWindowManager.waitUntilReadyToShow(null, () async {
           await WindowStateService.instance.restore(prefs);
           if (Platform.isLinux) {
-            await windowManager.focus();
+            await _desktopWindowManager.focus();
           }
         });
       }());
@@ -758,6 +780,7 @@ class MainApp extends ConsumerWidget {
                 _routeInteractionObserver,
                 browserDockObserver,
                 appRouteObserver,
+                contentPageRouteObserver,
                 keyboardFocusGuard,
                 JankNavObserver(),
                 EscFallbackObserver(),
@@ -933,9 +956,9 @@ class MainApp extends ConsumerWidget {
                 // 平台主线程 IPC)据此在滚动中让路,见 ScrollBusySignal
                 result = NotificationListener<ScrollNotification>(
                   onNotification: (notification) {
+                    ScrollBusySignal.onScrollNotification(notification);
                     if (notification is ScrollUpdateNotification ||
                         notification is ScrollStartNotification) {
-                      ScrollBusySignal.touch();
                       DisplayRefreshService.instance.interaction();
                     }
                     return false;
@@ -1056,7 +1079,7 @@ class _MainPageState extends ConsumerState<MainPage>
   DateTime? _lastTapTime;
   Timer? _pendingSingleTap;
   List<NavEntry> _lastResolvedEntries = const [];
-  Timer? _resumeDebounceTimer;
+  late final NetworkLifecycleCoordinator _networkLifecycle;
   final BackExitGuard _backExitGuard = BackExitGuard();
   bool _clipboardCheckInFlight = false;
 
@@ -1065,6 +1088,35 @@ class _MainPageState extends ConsumerState<MainPage>
   @override
   void initState() {
     super.initState();
+    _networkLifecycle = NetworkLifecycleCoordinator(
+      enterBackground: _enterBackground,
+      enableBackground: () async {
+        if (!mounted) return;
+        final user = ref.read(currentUserProvider).value;
+        if (user != null) {
+          await BackgroundNotificationService().enable(user.id);
+        }
+      },
+      disableBackground: BackgroundNotificationService().disable,
+      restoreNetwork: NetworkSettingsService.instance.ensureProxyAlive,
+      reloadSession: () async {
+        // iOS 后台 isolate 可能轮换 Cookie，恢复请求前先吸收磁盘上的新值。
+        if (Platform.isIOS) await CookieJarService().reloadPersistedCookies();
+      },
+      suspendPolling: MessageBusService().suspendForNetworkRecovery,
+      foregroundReady: _resumeFromBackground,
+      onError: (stage, error, stack) {
+        AppLogger.warning(
+          '网络生命周期恢复失败: $stage',
+          tag: 'NetworkLifecycle',
+          fields: {
+            'stage': stage,
+            'error': error.toString(),
+            'stackTrace': stack.toString(),
+          },
+        );
+      },
+    );
     WidgetsBinding.instance.addObserver(this);
     UserPresenceService().setForeground(true, countAsActivity: true);
     HardwareKeyboard.instance.addHandler(_handlePresenceKeyEvent);
@@ -1085,9 +1137,13 @@ class _MainPageState extends ConsumerState<MainPage>
       // request. MainPage is mounted only after onboarding/preheat is ready.
       unawaited(_consumePicoLaunchRequest());
       unawaited(
-        _runStartupUiTasks().catchError((Object e, StackTrace s) {
-          debugPrint('[MainPage] 启动 UI 任务失败: $e\n$s');
-        }),
+        _runStartupUiTasks()
+            .catchError((Object e, StackTrace s) {
+              debugPrint('[MainPage] 启动 UI 任务失败: $e\n$s');
+            })
+            .whenComplete(() {
+              if (mounted) MetaversePluginFileService.instance.attach(context);
+            }),
       );
       // 多账号后台快照:周期固化当前会话的 _t,防止切走的账号过期
       AccountManager().ensureAutoSnapshot();
@@ -1123,6 +1179,10 @@ class _MainPageState extends ConsumerState<MainPage>
       }
     });
 
+    // 提前捕获 container:登录成功广播可能落在本元素 deactivate/重挂载
+    // 窗口内,届时 containerOf(context) 会抛错把刷新链掐死(登录后无
+    // 登录态)。container 与根 ProviderScope 同生命周期,不受元素影响。
+    final appContainer = ProviderScope.containerOf(context, listen: false);
     _authStateSub = ref.listenManual<AsyncValue<void>>(authStateProvider, (
       _,
       next,
@@ -1130,9 +1190,7 @@ class _MainPageState extends ConsumerState<MainPage>
       next.whenData((_) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          AppStateRefresher.refreshAll(
-            ProviderScope.containerOf(context, listen: false),
-          );
+          AppStateRefresher.refreshAll(appContainer);
         });
       });
     });
@@ -1467,12 +1525,13 @@ class _MainPageState extends ConsumerState<MainPage>
 
   @override
   void dispose() {
+    MetaversePluginFileService.instance.detach(context);
     if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
       WindowStateService.instance.stopListening();
     }
     HardwareKeyboard.instance.removeHandler(_handlePresenceKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
-    _resumeDebounceTimer?.cancel();
+    _networkLifecycle.dispose();
     _pendingSingleTap?.cancel();
     _authErrorSub?.close();
     _authStateSub?.close();
@@ -1512,21 +1571,8 @@ class _MainPageState extends ConsumerState<MainPage>
       // 多账号快照:hidden 比 paused 早,赶在系统挂起 isolate 前把最新 _t
       // 固化下来(尽力而为,失败静默)
       unawaited(AccountManager().syncCurrentAccount());
-      // hidden 比 paused 更早触发，在系统挂起 Dart isolate 之前启动前台服务
-      // 取消待执行的 resume 操作（防止配置变更等假 resume）
-      _resumeDebounceTimer?.cancel();
-      _resumeDebounceTimer = null;
-      _enterBackground();
-      BrowserTrustCoordinator.instance.pauseForBackground();
-    } else if (state == AppLifecycleState.resumed) {
-      // 延迟执行，避免系统配置变更（主题切换等）触发的假 resume
-      _resumeDebounceTimer?.cancel();
-      _resumeDebounceTimer = Timer(const Duration(milliseconds: 500), () {
-        if (!mounted) return;
-        _resumeDebounceTimer = null;
-        unawaited(_resumeFromBackground());
-      });
     }
+    _networkLifecycle.didChangeAppLifecycleState(state);
   }
 
   @override
@@ -1549,28 +1595,14 @@ class _MainPageState extends ConsumerState<MainPage>
     debugPrint('[MainPage] 内存压力:已清理解析/flatten 缓存');
   }
 
-  Future<void> _resumeFromBackground() async {
-    // App 回到前台 — 停止后台保活 + 恢复所有频道 + 刷新通知。
-    try {
-      await BackgroundNotificationService().disable();
-      MessageBusService().exitBackgroundMode();
-      if (Platform.isIOS) {
-        // iOS 后台轮询任务在独立 isolate 写 cookie 文件，回前台时重载
-        // 磁盘值，避免主 isolate 用旧缓存覆盖后台轮换的 token
-        CookieJarService().reloadPersistedCookies();
-      }
-      if (!mounted) return;
-      ref.invalidate(notificationListProvider);
-      // 检查 DOH 代理是否在后台期间失效，若失效则自动重启
-      NetworkSettingsService.instance.ensureProxyAlive();
-      // 回到前台时主动检查连通性（等同 Discourse 的 visibilitychange）
-      unawaited(ConnectivityService().check());
-      unawaited(_checkClipboardTopicLink());
-    } catch (e) {
-      debugPrint('[MainPage] 恢复前台失败: $e');
-    } finally {
-      BrowserTrustCoordinator.instance.resumeFromBackground(reason: 'resume');
-    }
+  void _resumeFromBackground() {
+    if (!mounted) return;
+    // 等连接池、系统代理和 Cookie 的恢复步骤结束，再恢复信任维护和前台请求。
+    BrowserTrustCoordinator.instance.resumeFromBackground(reason: 'resume');
+    MessageBusService().exitBackgroundMode();
+    ref.invalidate(notificationListProvider);
+    unawaited(ConnectivityService().check());
+    unawaited(_checkClipboardTopicLink());
   }
 
   bool _handlePresenceKeyEvent(KeyEvent event) {
@@ -1665,8 +1697,10 @@ class _MainPageState extends ConsumerState<MainPage>
     }
   }
 
-  /// App 进入后台：先启动前台服务保活，再切换到只轮询通知频道
-  Future<void> _enterBackground() async {
+  /// 立即登记后台模式；保活服务的异步交接由网络生命周期协调器串行执行。
+  void _enterBackground() {
+    MessageBusService().enterBackgroundMode();
+    BrowserTrustCoordinator.instance.pauseForBackground();
     // 清后台图片内存缓存按平台分派:
     // - 桌面端跳过——最小化即触发本回调,一次性并发销毁大量 GPU 贴图
     //   (SkImage_Ganesh/GrTextureProxy)疑撞 Skia disposal 问题
@@ -1683,19 +1717,6 @@ class _MainPageState extends ConsumerState<MainPage>
     // 诊断快照落盘:进程随后被杀时环形缓冲现场不再全丢(监控未启用
     // 或无记录时内部直接返回;静默失败,不干扰退后台路径)
     unawaited(FrameJankMonitor.persistSnapshot());
-
-    try {
-      final user = ref.read(currentUserProvider).value;
-      if (user != null) {
-        // 先启动前台服务，确保进程不被杀死
-        await BackgroundNotificationService().enable(user.id);
-      }
-      // 服务就绪后再切换轮询模式
-      MessageBusService().enterBackgroundMode();
-    } catch (e) {
-      // 自签名应用可能不支持 BGTaskScheduler，静默忽略
-      debugPrint('[MainPage] 进入后台失败: $e');
-    }
   }
 
   Future<void> _handleAuthError(String message) async {
@@ -1767,6 +1788,10 @@ class _MainPageState extends ConsumerState<MainPage>
     final currentUserAsync = ref.watch(currentUserProvider);
     final user = currentUserAsync.value;
 
+    ref.watch(metaverseTaskDriverProvider);
+    ref.watch(metaverseLinkDefaultsProvider);
+    ref.watch(metaverseUpdateDriverProvider);
+
     // While the persisted identity is being resolved, null is not evidence
     // of a guest session. Rendering guest navigation here can remove private
     // tabs, reset the selected destination and flash anonymous account UI.
@@ -1789,7 +1814,11 @@ class _MainPageState extends ConsumerState<MainPage>
     final bottomNavIds = ref.watch(
       preferencesProvider.select((p) => p.bottomNavIds),
     );
-    final entries = _resolveEntries(bottomNavIds, user);
+    final entries = _resolveEntries(
+      bottomNavIds,
+      user,
+      ref.watch(navEntriesProvider),
+    );
     _lastResolvedEntries = entries;
 
     final hasNotificationEntry = entries.any(
@@ -1812,7 +1841,10 @@ class _MainPageState extends ConsumerState<MainPage>
     // 按稳定 id 定位当前页；当前页被过滤（如退出登录后 requiresLogin
     // entry 消失）时回退到第一个 page，下标绝不残留旧语义
     var safePageIndex = pageEntries.indexWhere((e) => e.id == _currentEntryId);
-    if (safePageIndex < 0) safePageIndex = 0;
+    if (safePageIndex < 0) {
+      safePageIndex = 0;
+      _currentEntryId = pageEntries.first.id;
+    }
 
     // 底栏 selectedIndex 是当前激活 page 在 entries（含 panel/action）中的位置
     final selectedBottomIndex = pageEntries.isEmpty
@@ -1952,9 +1984,22 @@ class _MainPageState extends ConsumerState<MainPage>
                                           NavEntryIds.notifications &&
                                       safePageIndex != i
                                   ? const SizedBox.shrink()
-                                  : pageEntries[i].pageBuilder!(
-                                      context,
-                                      safePageIndex == i,
+                                  : NavigationActivityScope(
+                                      active: safePageIndex == i,
+                                      action: ref.watch(navActionBusProvider),
+                                      child: pageEntries[i].lazy
+                                          ? LazyNavigationPage(
+                                              active: safePageIndex == i,
+                                              builder: (context) =>
+                                                  pageEntries[i].pageBuilder!(
+                                                    context,
+                                                    safePageIndex == i,
+                                                  ),
+                                            )
+                                          : pageEntries[i].pageBuilder!(
+                                              context,
+                                              safePageIndex == i,
+                                            ),
                                     ),
                             ),
                           ),
@@ -1981,32 +2026,15 @@ class _MainPageState extends ConsumerState<MainPage>
   /// - 未登录时过滤掉 requiresLogin 的 entry
   /// - 去重
   /// - 补齐 locked entry（防御；正常情况编辑器已保证包含）
-  List<NavEntry> _resolveEntries(List<String> ids, User? user) {
-    final all = NavEntryRegistry.buildAll();
-    final byId = {for (final e in all) e.id: e};
-    final resolved = <NavEntry>[];
-    final seen = <String>{};
-
-    for (final storedId in ids) {
-      final id = NavEntryRegistry.canonicalId(storedId);
-      final e = byId[id];
-      if (e == null) continue;
-      if (e.requiresLogin && user == null) continue;
-      if (seen.contains(id)) continue;
-      resolved.add(e);
-      seen.add(id);
-    }
-
-    // 补 locked（防御偏好被外部写坏）
-    for (final id in NavEntryRegistry.lockedIds()) {
-      if (seen.contains(id)) continue;
-      final e = byId[id];
-      if (e == null) continue;
-      if (e.requiresLogin && user == null) continue;
-      resolved.add(e);
-      seen.add(id);
-    }
-
+  List<NavEntry> _resolveEntries(
+    List<String> ids,
+    User? user,
+    List<NavEntry> all,
+  ) {
+    // 偏好里可能存着旧版本的 id（seeking/birthdays/site_guidelines…），先归一化。
+    final resolved = resolveNavigationEntries(all, [
+      for (final id in ids) NavEntryRegistry.canonicalId(id),
+    ], loggedIn: user != null);
     return PlatformUtils.isDesktop
         ? NavEntryRegistry.desktopEntries(resolved)
         : resolved;
