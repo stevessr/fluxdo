@@ -81,28 +81,26 @@ class StevessrCanvas extends StatelessWidget {
   }
 
   Widget _buildCharacter(StevessrRenderParams p) {
-    if (!StevessrCharacterAssets.usesDelta(p.character, p.expression)) {
-      return Image.asset(
-        _expressionAsset,
-        fit: BoxFit.fill,
-        filterQuality: FilterQuality.high,
-        gaplessPlayback: true,
-        errorBuilder: (context, error, stackTrace) => const SizedBox(),
-      );
-    }
+    // 统一走 StevessrCharacterAssets.load：注入解析器（Android 资源包）时
+    // 非 delta 主图同样从资源包读取；无解析器时回退包内资产。
     return FutureBuilder<Uint8List>(
       key: ValueKey('${p.character.name}/${p.expression.key}'),
       future: StevessrCharacterAssets.load(p.character, p.expression),
       builder: (context, snapshot) {
-        if (snapshot.hasError) return const SizedBox();
         final bytes = snapshot.data;
         if (bytes == null) {
-          return Image.asset(
-            _expressionAsset,
-            fit: BoxFit.fill,
-            filterQuality: FilterQuality.high,
-            errorBuilder: (context, error, stackTrace) => const SizedBox(),
-          );
+          // 加载中或失败：无 delta 的主图仍可直接用 asset 过渡显示。
+          if (snapshot.hasError ||
+              !StevessrCharacterAssets.usesDelta(p.character, p.expression)) {
+            return Image.asset(
+              _expressionAsset,
+              fit: BoxFit.fill,
+              filterQuality: FilterQuality.high,
+              gaplessPlayback: true,
+              errorBuilder: (context, error, stackTrace) => const SizedBox(),
+            );
+          }
+          return const SizedBox();
         }
         return Image.memory(
           bytes,

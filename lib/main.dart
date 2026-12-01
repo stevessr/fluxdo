@@ -32,11 +32,13 @@ import 'widgets/common/app_glass_settings.dart';
 import 'widgets/user/account_switcher_sheet.dart';
 
 import 'package:common_ui/common_ui.dart';
+import 'package:stevessr_generator/stevessr_generator.dart' show StevessrCharacterAssets;
 
 import 'services/display_refresh_service.dart';
 
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import 'services/fonts/offline_resource_pack.dart';
 import 'services/network/cookie/csrf_token_service.dart';
 import 'services/network/system_proxy_service.dart';
 import 'services/network/cookie/cookie_devtools_extension.dart';
@@ -228,6 +230,27 @@ Future<void> main(List<String> arguments) async {
   // 走播放器的错误卡兜底(「用浏览器打开」),不影响其他功能。
   if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) {
     VideoPlayerMediaKit.ensureInitialized(windows: true, linux: true);
+  }
+
+  // StevesSR 生成器角色素材:Android 上优先读离线资源包(可选 APK),
+  // 命中后不再经过 rootBundle;包未安装或路径缺失自动回退包内资产。
+  // 路径映射:packages/stevessr_generator/assets/images/avater/<set>/<file>
+  //   → 资源包 avatars/<set>/<file>(清单与文件名白名单在宿主桥校验)。
+  if (!kIsWeb && Platform.isAndroid) {
+    StevessrCharacterAssets.byteResolver = (path) async {
+      const packagePrefix =
+          'packages/stevessr_generator/assets/images/avater/';
+      if (!path.startsWith(packagePrefix)) return null;
+      final relative = path.substring(packagePrefix.length);
+      final resolved = relative.endsWith('/manifest.json')
+          ? OfflineResourcePack.avatarManifestPath(relative.split('/').first)
+          : OfflineResourcePack.avatarPath(
+              relative.split('/').first,
+              relative.split('/').last.replaceAll('.webp', ''),
+            );
+      if (resolved == null) return null;
+      return OfflineResourcePack.instance.readAvatar(resolved);
+    };
   }
 
   // Rust 动图管线的首帧(挂载瞬态的裸 RGBA 上传,不经 binding)注入

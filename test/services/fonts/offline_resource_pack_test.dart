@@ -11,6 +11,22 @@ void main() {
         'emoji/noto/woman_technologist.png');
   });
 
+  test('generator avatar pack paths map fixed sets and reject traversal', () {
+    expect(OfflineResourcePack.avatarPath('stevessr', 'neutral'),
+        'avatars/stevessr/neutral.webp');
+    expect(OfflineResourcePack.avatarPath('witch_judgment', '夏目安安'),
+        'avatars/witch_judgment/夏目安安.webp');
+    expect(OfflineResourcePack.avatarManifestPath('touhou'),
+        'avatars/touhou/manifest.json');
+    expect(OfflineResourcePack.avatarManifestPath('emoji'), isNull);
+    for (final set in ['emoji', '../fonts', 'stevessr/../emoji']) {
+      expect(OfflineResourcePack.avatarPath(set, 'neutral'), isNull);
+    }
+    for (final name in ['../secret', 'a/b', 'x.png', '', 'x.webp']) {
+      expect(OfflineResourcePack.avatarPath('stevessr', name), isNull);
+    }
+  });
+
   test('rejects traversal, unknown sets and malformed skin tones', () {
     for (final name in ['../secret', 'a/b', 'x:t9', 'x.png', '']) {
       expect(OfflineResourcePack.emojiPath(name, 'noto'), isNull);

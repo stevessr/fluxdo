@@ -34,6 +34,7 @@ apk="$out/fluxdo-offline-font-emoji.apk"
 grep -Fq 'com.github.lingyan000.fluxdo.action.PLUGIN' "$out/manifest.txt"
 ! grep -Fq 'android.intent.category.LAUNCHER' "$out/manifest.txt"
 python3 - "$apk" <<'PY'
+import json
 import sys, zipfile
 from PIL import Image
 import io
@@ -44,6 +45,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert "assets/emoji/noto_3d/grinning.png" in names
     with Image.open(io.BytesIO(z.read("assets/emoji/noto_animated/grinning.webp"))) as im:
         assert im.n_frames > 1
+    assert "assets/avatars/manifest.json" in names
+    assert "assets/avatars/stevessr/neutral.webp" in names
+    assert "assets/avatars/touhou/reimu.webp" in names
     assert "assets/pack.json" in names
+    pack = json.loads(z.read("assets/pack.json"))
+    assert pack["avatars"]["stevessr"] >= 20
 PY
 ls -lh "$apk"

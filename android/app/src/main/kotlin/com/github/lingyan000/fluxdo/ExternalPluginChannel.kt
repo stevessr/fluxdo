@@ -30,9 +30,16 @@ internal class ExternalPluginChannel(
         private const val API_VERSION = "com.github.lingyan000.fluxdo.plugin.API_VERSION"
         private const val INSERT_IMAGE_REQUEST = 0xF1D0
         private const val MAX_GENERATED_IMAGE_BYTES = 12 * 1024 * 1024
+        // 生成器主图约 1 MiB（无损 WebP），清单不足 4 KiB；统一 8 MiB 上限。
+        private const val AVATAR_BYTE_LIMIT = 8 * 1024 * 1024
         private const val PACK_PACKAGE = "com.github.stevessr.fluxdo.resources"
         private val FONT_PATH = Regex("^(fonts/[0-9a-f]{64}|emoji_fonts/[0-9a-f]{40})\\.ttf$")
         private val EMOJI_PATH = Regex("^emoji/(noto|twemoji|fluentui|openmoji|unicode|noto_3d|noto_animated)/[a-z0-9_+\\-]+(/[1-6])?\\.(png|webp)$")
+        // StevesSR 生成器角色素材：固定目录与清单，文件名允许中文角色名。
+        private val AVATAR_PATH = Regex(
+            "^avatars/(manifest\\.json|(stevessr|touhou|llm|blue_archive|witch_judgment)/" +
+                "[\\w\\u4e00-\\u9fff+\\-]+\\.webp)$",
+        )
     }
 
     private val packExecutor = Executors.newFixedThreadPool(2)
@@ -40,14 +47,23 @@ internal class ExternalPluginChannel(
     private val channel = MethodChannel(messenger, CHANNEL).also { channel ->
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
-                "copyPackFont", "readPackEmoji" -> {
+                "copyPackFont", "readPackEmoji", "readPackAvatar" -> {
                     val path = call.argument<String>("path").orEmpty()
                     val font = call.method == "copyPackFont"
-                    if (!(if (font) FONT_PATH else EMOJI_PATH).matches(path)) {
+                    val pattern = when (call.method) {
+                        "copyPackFont" -> FONT_PATH
+                        "readPackAvatar" -> AVATAR_PATH
+                        else -> EMOJI_PATH
+                    }
+                    if (!pattern.matches(path)) {
                         result.error("INVALID_ASSET", "Invalid resource pack path", null)
                     } else {
                         packExecutor.execute {
-                            val value = readPackAsset(path, font)
+                            val value = if (call.method == "readPackAvatar") {
+                                readPackAsset(path, font = false, byteLimit = AVATAR_BYTE_LIMIT)
+                            } else {
+                                readPackAsset(path, font)
+                            }
                             activity.runOnUiThread { result.success(value) }
                         }
                     }
@@ -85,7 +101,11 @@ internal class ExternalPluginChannel(
 
     // Read only the designated package's assets. Never load its code or
     // accept a filesystem path from a third-party application.
-    private fun readPackAsset(path: String, font: Boolean): Map<String, Any?> {
+    private fun readPackAsset(
+        path: String,
+        font: Boolean,
+        byteLimit: Int = if (font) 80 * 1024 * 1024 else 2 * 1024 * 1024,
+    ): Map<String, Any?> {
         val pack = try {
             activity.createPackageContext(PACK_PACKAGE, 0)
         } catch (_: PackageManager.NameNotFoundException) {
@@ -96,7 +116,7 @@ internal class ExternalPluginChannel(
         var temporary: File? = null
         return try {
             pack.assets.open(path).use { input ->
-                val limit = if (font) 80 * 1024 * 1024 else 2 * 1024 * 1024
+                val limit = byteLimit
                 if (font) {
                     val target = File.createTempFile("pack-font-", ".ttf", activity.cacheDir)
                     temporary = target

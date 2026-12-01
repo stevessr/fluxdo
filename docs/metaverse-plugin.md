@@ -80,4 +80,6 @@ StevesSR 表情包生成器同时以官方内置服务的形式提供：与 LDC/
 
 未开启内置服务时，Android 上已安装的外部插件 APK 仍按原外部插件契约在同一分页中发现与启动；内置服务可用时只展示内置入口，避免同一面板出现两份生成器。外部 APK 通道仅 Android 提供，内置服务覆盖全部平台。
 
+可选的[离线字体与表情资源包](../../packages/offline_resources/README.md)同时携带生成器的全部角色素材（`assets/avatars/`）。Android 上应用启动时优先从资源包读取素材，包未安装或缺少对应文件时回退应用内置资产；宿主桥按固定目录与文件名白名单校验每次读取。
+
 实现位于 `lib/modules/metaverse/builtin/stevessr_generator_service.dart`；生成器本体是独立包 `packages/stevessr_generator`，不 import 应用层。
