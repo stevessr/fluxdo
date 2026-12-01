@@ -41,12 +41,12 @@ void main() {
       Directory('lib'),
       for (final package
           in Directory('packages').listSync().whereType<Directory>())
-        if (File(package.path + '/pubspec.yaml').existsSync() &&
+        if (File('${package.path}/pubspec.yaml').existsSync() &&
             workspacePackage.hasMatch(
-              File(package.path + '/pubspec.yaml').readAsStringSync(),
+              File('${package.path}/pubspec.yaml').readAsStringSync(),
             ) &&
-            Directory(package.path + '/lib').existsSync())
-          Directory(package.path + '/lib'),
+            Directory('${package.path}/lib').existsSync())
+          Directory('${package.path}/lib'),
     ];
     final hits = <String, List<String>>{};
     for (final file in roots.expand(
@@ -58,7 +58,7 @@ void main() {
       for (final match in legacyUiImport.allMatches(source)) {
         final line =
             '\n'.allMatches(source.substring(0, match.start)).length + 1;
-        hits.putIfAbsent(path, () => <String>[]).add(path + ':' + line.toString());
+        hits.putIfAbsent(path, () => <String>[]).add('$path:$line');
       }
     }
     final unexpected = <String>[];
@@ -83,8 +83,8 @@ void main() {
       isEmpty,
       reason:
           '这些文件已不再直接 import flutter/material.dart，请从 '
-          'legacyUiImportBudget 中删除，保持基线只降不升：\n' +
-          stale.join('\n'),
+          'legacyUiImportBudget 中删除，保持基线只降不升：\n'
+          '${stale.join('\n')}',
     );
   });
 }
