@@ -58,7 +58,7 @@ widget SearchPage = PageLayout(
 | `Button` | `label`、`icon`、`variant`、`enabled: true`、`loading: false`、`fullWidth: false` | `onPressed`。variant 支持 tonal、outlined、text，默认填充按钮。loading 时显示进度并禁用；fullWidth 填满父级分配的宽度，在 Row 中应包入 Expanded |
 | `IconButton` | `icon`、可选 `child`、`tooltip`、`enabled: true`、`loading: false`、可选 `selected` | `onPressed`。加载或禁用时不能点击；选中图标使用实心填充。`iconButtonContent` 能力允许用 `child` 替换图标，例如 `Avatar(size: 28)`，保留按钮触区、提示、键盘焦点和禁用语义。未知图标使用 extension，省略回调时禁用 |
 | `Symbol` | `name`、`size`、`color` | 未知图标使用 extension |
-| `Image` | `url`、`width`、`height`、`fit: cover`、`radius: 0`、`preview: false` | HTTPS 匿名加载，跳转逐跳校验图片权限，HTTP 地址先升级 HTTPS。支持位图和静态 SVG，失败后可点击重试。响应最多 16 MiB，位图解码尺寸受组件限制 |
+| `Image` | `url`、`width`、`height`、`fit: cover`、`radius: 0`、`preview: false` | 支持 `asset:<名称>` 引用包自带素材（见下文「自带素材」）；其余 HTTPS 匿名加载，跳转逐跳校验图片权限，HTTP 地址先升级 HTTPS。支持位图和静态 SVG，失败后可点击重试。响应最多 16 MiB，位图解码尺寸受组件限制 |
 | `Statistics` | `items: [{value, label}]`，最多 12 项；`loading: false` | 数字与标签自动分列，大字与窄屏换行。加载时保留已提供的标签，数值用匹配字体行高的骨架占位；提前传入条目和标签可保持列数与布局稳定，不把未知值当作 0。无内置点击行为，可放在整卡入口中 |
 | `Amount` | `value`、`unit`、`original`、`style: titleLarge`、`color` | 主题金额，原值删除线，空间不足时换行；值由插件格式化 |
 | `QuantityInput` | `value`、`min: 1`、`max: 9999`、`enabled: true` | `onChanged` 回传 `{value: number}`，边界禁用增减；脚本回写 value |
@@ -252,6 +252,14 @@ widget Market = GridPage(layout: "equalHeight", minTileWidth: 150.0,
 只有账号、筛选等内容身份变化时才清空旧内容。报价等局部请求在对应区域显示占位，不在整页顶部增加加载块。
 
 页面滚动区延伸至系统手势区域，末尾 padding 保护最后一项；固定底部操作在手势区域上方。
+
+### 自带素材
+
+`.fluxplugin` 可携带一个可选的 `assets` 对象：键为素材名（`[a-z0-9][a-z0-9_.-]{0,63}`），值为图片文件的 base64（PNG、JPEG、WebP 或 SVG）。上限为单文件 512 KiB、总量 2 MiB、最多 32 个，这些字节计入整包 2 MiB 限制——素材较大的插件应改用 HTTPS 图片并声明 `publicImages`。
+
+界面里 `Image(url: "asset:banner")`、`Avatar(url: "asset:avatar")` 直接从已安装包读取，不消耗网络权限，也没有缓存过期问题；素材跟随代码版本保存，更新插件即整体替换，卸载即清除。`asset:` 仅被 `Image` 与 `Avatar` 识别，`Markdown` 里的图片仍须为 HTTPS。`assets` 不参与发布者签名的既有载荷，市场分发依赖整包摘要校验；对素材完整性有更高要求时继续用 HTTPS 源。
+
+官方打包器 `dart run tool/pack_metaverse_plugin.dart <目录> <输出>` 会自动把插件目录下 `assets/` 内的文件（不含子目录，文件名去掉扩展名作为素材名）编入包。远程清单分发（`pages[].navigation` 同源的 ui/script 两个文件）不携带素材。
 空的底部插槽不会保留操作栏间距。普通声明式页面由宿主提供安全间距，不需要再包整页 SafeArea。
 
 ### 时间线

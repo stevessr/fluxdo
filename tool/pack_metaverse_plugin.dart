@@ -41,10 +41,37 @@ Future<void> main(List<String> args) async {
     }
     files[path] = await file.readAsString();
   }
+  // 可选的 assets/ 目录：打包为 base64 素材映射，客户端安装时复检
+  // 名称、体积与图片格式。目录名即界面引用的 `asset:<名称>`。
+  final assets = <String, String>{};
+  final assetsDirectory = Directory.fromUri(root.resolve('assets/'));
+  if (assetsDirectory.existsSync()) {
+    final canonicalRoot = Directory(
+      await Directory.fromUri(root).resolveSymbolicLinks(),
+    ).absolute.uri;
+    final artFiles =
+        assetsDirectory
+            .listSync(recursive: true, followLinks: false)
+            .whereType<File>()
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+    for (final file in artFiles) {
+      final name = file.uri.pathSegments.last.replaceAll(RegExp(r'\.[^.]+$'), '');
+      final resolved = File(await file.resolveSymbolicLinks()).absolute.uri;
+      if (!resolved.toString().startsWith(canonicalRoot.toString())) {
+        throw FormatException('素材位于插件目录之外：${file.path}');
+      }
+      assets[name] = base64.encode(await file.readAsBytes());
+    }
+  }
   final output = File(args.last);
   await output.parent.create(recursive: true);
   await output.writeAsString(
-    jsonEncode({'manifest': manifest, 'files': files}),
+    jsonEncode({
+      'manifest': manifest,
+      'files': files,
+      if (assets.isNotEmpty) 'assets': assets,
+    }),
   );
   stdout.writeln(output.absolute.path);
 }

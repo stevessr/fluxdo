@@ -21,6 +21,7 @@ import '../../../services/log/log_writer.dart';
 import '../../../utils/link_launcher.dart' show LinkOpenMode;
 
 import 'metaverse_plugin_installer.dart';
+import 'metaverse_plugin_assets.dart';
 import 'metaverse_plugin_manifest.dart';
 import 'metaverse_plugin_permission.dart';
 import 'metaverse_plugin_network.dart';
@@ -129,6 +130,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
     this.idleTimeout = const Duration(seconds: 30),
     this._clock = DateTime.now,
     this.codeLoader,
+    this.codeBundleLoader,
     this.imageCacheSource,
     this._blockedPermissions = const {},
   });
@@ -307,6 +309,12 @@ class MetaversePluginHost implements MetaversePluginBridge {
   String get runtimeId => _runtimeId;
   final Future<MetaversePluginCode> Function()? codeLoader;
 
+  /// 开发会话注入的代码+素材快照；正式安装走 [_store.readCodeBundle]。
+  final Future<MetaversePluginCodeBundle> Function()? codeBundleLoader;
+
+  /// 当前实例的自带素材；界面 Image/Avatar 以 `asset:<名称>` 引用。
+  MetaversePluginAssetSet _bundledAssets = const MetaversePluginAssetSet.empty();
+
   /// 仅开发协调器使用；等本轮事件及宿主调用结束后再替换模块。
   bool get canApplyDevelopmentUpdate => !_uiBusy && (_runtime?.isIdle ?? false);
 
@@ -448,6 +456,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
     _surfaceContexts.clear();
     _surfaceData.clear();
     _widgets = null;
+    _bundledAssets = const MetaversePluginAssetSet.empty();
     _uiBusy = false;
     _preparedNavigation = null;
     _clearActivation();
@@ -469,7 +478,16 @@ class MetaversePluginHost implements MetaversePluginBridge {
         throw const MetaversePluginCallException('plugin_api_upgrade_required');
       }
       stage = 'read_code';
-      final code = await (codeLoader?.call() ?? _store.readCode(id));
+      final bundleLoader = codeBundleLoader ??
+          (codeLoader == null
+              ? () => _store.readCodeBundle(id)
+              : () async => (
+                  code: await codeLoader!(),
+                  assets: const MetaversePluginAssetSet.empty(),
+                ));
+      final bundle = await bundleLoader();
+      final code = bundle.code;
+      _bundledAssets = bundle.assets;
       if (generation != _generation) throw const PluginOperationCancelled();
       _storageMigrationScript = code.script;
       stage = 'validate_ui';
@@ -517,6 +535,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
           metaverseWidgetLibraryName,
           createMetaverseWidgetLibrary(
             loadImage: image, reloadImage: (uri) => image(uri, reload: true),
+            loadAsset: (name) async => _bundledAssets.resolve(name),
           ),
         )
         ..update(metaversePluginLibraryName, library);

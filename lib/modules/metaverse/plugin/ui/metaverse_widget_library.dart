@@ -90,11 +90,12 @@ const _allowedCoreWidgets = {
 LocalWidgetLibrary createMetaverseWidgetLibrary({
   required Future<Uint8List> Function(Uri) loadImage,
   Future<Uint8List> Function(Uri)? reloadImage,
+  Future<Uint8List?> Function(String)? loadAsset,
 }) {
   final core = createCoreWidgets().widgets;
   return LocalWidgetLibrary({
     for (final name in _allowedCoreWidgets) name: core[name]!,
-    ..._hostWidgets(loadImage, reloadImage),
+    ..._hostWidgets(loadImage, reloadImage, loadAsset),
   });
 }
 
@@ -258,6 +259,7 @@ Widget? _icon(BuildContext context, DataSource source, List<Object> key) {
 Map<String, LocalWidgetBuilder> _hostWidgets(
   Future<Uint8List> Function(Uri) loadImage, [
   Future<Uint8List> Function(Uri)? reloadImage,
+  Future<Uint8List?> Function(String)? loadAsset,
 ]) => {
   ..._pageWidgets(),
   'GridPage': _buildGridPage,
@@ -355,6 +357,7 @@ Map<String, LocalWidgetBuilder> _hostWidgets(
         : Text(name.characters.first.toUpperCase(), style: Theme.of(context).textTheme.labelLarge)));
     final count = source.v<int>(['count']) ?? 0;
     final avatar = Semantics(label: name, image: true, child: ClipOval(child: _PluginImage(
+      loadAsset: loadAsset,
       url: source.v<String>(['url']) ?? '', width: size, height: size, fit: BoxFit.cover,
       radius: BorderRadius.zero, load: loadImage, reload: reloadImage, fallback: fallback)));
     return count > 0 ? Badge.count(count: count, maxCount: 99, child: avatar) : avatar;
@@ -537,6 +540,7 @@ Map<String, LocalWidgetBuilder> _hostWidgets(
   ),
 
   'Image': (context, source) => _PluginImage(
+    loadAsset: loadAsset,
     preview: source.v<bool>(['preview']) == true,
     url: source.v<String>(['url']) ?? '',
     width: _number(source, ['width']),
@@ -953,6 +957,7 @@ class _PluginImage extends StatefulWidget {
     required this.fit,
     required this.radius,
     required this.load,
+    this.loadAsset,
     this.reload,
     this.fallback,
     this.preview = false,
@@ -964,10 +969,19 @@ class _PluginImage extends StatefulWidget {
   final BoxFit fit;
   final BorderRadius radius;
   final Future<Uint8List> Function(Uri) load;
+
+  /// `asset:<名称>` 引用的包自带素材读取器；为空时素材 URL 视为无效。
+  final Future<Uint8List?> Function(String)? loadAsset;
   final Future<Uint8List> Function(Uri)? reload;
   @override
   State<_PluginImage> createState() => _PluginImageState();
 }
+
+/// `asset:<名称>` 形式的自带素材引用。
+final _pluginAssetUrl = RegExp(r'^asset:([a-z0-9][a-z0-9_.-]{0,63})$');
+
+/// 解析界面图片 URL：自带素材返回素材名，网络/未知形式返回 null。
+String? metaverseAssetNameOf(String url) => _pluginAssetUrl.firstMatch(url)?.group(1);
 
 class _PluginImageState extends State<_PluginImage> {
   Future<Uint8List>? _request;
@@ -998,6 +1012,18 @@ class _PluginImageState extends State<_PluginImage> {
 
   void _update({bool retry = false}) {
     _svg = null;
+    final asset = _pluginAssetUrl.firstMatch(widget.url);
+    if (asset != null) {
+      // 自带素材：不经过网络权限；素材与代码同版本保存，重试直接重读。
+      final loader = widget.loadAsset;
+      _request = loader == null
+          ? null
+          : loader(asset.group(1)!).then(
+              (bytes) =>
+                  bytes ?? (throw StateError('插件未声明素材 ${asset.group(1)}')),
+            );
+      return;
+    }
     final uri = Uri.tryParse(widget.url);
     _request = uri != null && (uri.scheme == 'https' || uri.scheme == 'http')
         ? (retry ? widget.reload ?? widget.load : widget.load)(uri)

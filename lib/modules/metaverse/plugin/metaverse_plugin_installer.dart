@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:rfw/formats.dart';
 
+import 'metaverse_plugin_assets.dart';
 import 'metaverse_plugin_manifest.dart';
 import 'metaverse_plugin_network.dart';
 import 'metaverse_plugin_store.dart';
@@ -18,12 +19,16 @@ class MetaversePluginPackage {
     required this.manifest,
     required this.source,
     required this.code,
+    this.assets = const MetaversePluginAssetSet.empty(),
     this.signature,
   });
 
   final MetaversePluginManifest manifest;
   final String source;
   final MetaversePluginCode code;
+
+  /// 包自带素材（base64 已解码），安装后随代码同版本保存。
+  final MetaversePluginAssetSet assets;
   final MetaversePackageSignature? signature;
 }
 
@@ -52,7 +57,7 @@ class MetaversePluginInstaller {
   final MetaversePluginNetwork _network;
   final List<String> reservedHosts;
 
-  /// 文件包含清单和两个文本资源，不解压、不读取插件指定的本地路径。
+  /// 文件包含清单、两个文本资源和可选的自带素材；素材按 base64 计入整包。
   static const maxBundleBytes = 2 * 1024 * 1024;
   Future<MetaversePluginPackage> importBundle(
     Stream<List<int>> stream, {String? source, String? expectedDigest}
@@ -79,9 +84,15 @@ class MetaversePluginInstaller {
       reservedHosts: reservedHosts,
     );
     final files = bundle['files'] as Map<String, dynamic>;
+    final MetaversePluginAssetSet assets;
+    try {
+      assets = MetaversePluginAssetSet.parse(bundle['assets']);
+    } on FormatException catch (error) {
+      throw MetaversePluginInstallException('插件素材无效: ${error.message}');
+    }
     final package = _checkedFiles(manifest, files, source ?? 'file:${manifest.id}');
     return MetaversePluginPackage(manifest: package.manifest, source: package.source, code: package.code,
-      signature: MetaversePackageSignature.verify(bundle));
+      assets: assets, signature: MetaversePackageSignature.verify(bundle));
   }
 
   MetaversePluginPackage _checkedFiles(
@@ -104,6 +115,7 @@ class MetaversePluginInstaller {
     );
   }
 
+  /// 远程清单只分发代码，不分发自带素材；需要素材的插件用 .fluxplugin 导入。
   Future<MetaversePluginPackage> fetch(String manifestUrl) async {
     final source = Uri.tryParse(manifestUrl.trim());
     if (source == null || source.scheme != 'https' || source.host.isEmpty) {

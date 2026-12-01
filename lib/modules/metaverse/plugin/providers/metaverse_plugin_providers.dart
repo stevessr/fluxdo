@@ -207,15 +207,15 @@ class MetaversePluginsController
         PluginVersion.parse(package.manifest.version).compareTo(PluginVersion.parse(expected.manifest.version)) > 0;
     if (!valid()) return false;
     final status = await _store.releaseStatus(expected.id);
-    if ((status['rejected'] as List? ?? []).contains(MetaversePluginStore.revisionOf(package.code))) {
+    if ((status['rejected'] as List? ?? []).contains(MetaversePluginStore.revisionOf(package.code, package.assets))) {
       throw const MetaversePluginCallException('update_rejected_version');
     }
-    await _store.writeCode(expected.id, package.code);
+    await _store.writeCode(expected.id, package.code, package.assets);
     if (!valid()) return false;
     final next = InstalledMetaversePlugin(manifest: package.manifest, source: expected.source,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
-      codeRevision: MetaversePluginStore.revisionOf(package.code), enabled: expected.enabled,
+      codeRevision: MetaversePluginStore.revisionOf(package.code, package.assets), enabled: expected.enabled,
       suspendedReason: expected.suspendedReason, blockedPermissions: expected.blockedPermissions);
     final control = expected.manifest.tasks.isEmpty ? null : await ref.read(metaverseTaskStoreProvider.future);
     if (!valid()) return false;
@@ -383,13 +383,13 @@ class MetaversePluginsController
     if (!changedSource && previous?.manifest.apiVersion == 1 && manifest.apiVersion == 2) {
       await _store.importLegacyStorage(manifest.id);
     }
-    await _store.writeCode(manifest.id, package.code);
+    await _store.writeCode(manifest.id, package.code, package.assets);
     final next = InstalledMetaversePlugin(
       manifest: manifest,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
       source: package.source,
-      codeRevision: MetaversePluginStore.revisionOf(package.code),
+      codeRevision: MetaversePluginStore.revisionOf(package.code, package.assets),
       enabled: restoreData == null && !changedSource && (previous?.enabled ?? false),
       blockedPermissions: blocked,
     );
@@ -656,7 +656,7 @@ class MetaversePluginHosts with WidgetsBindingObserver {
       imageCacheSource: jsonEncode([plugin.source, plugin.publisherKey]),
       blockedPermissions: plugin.blockedPermissions,
       store: _ref.read(metaversePluginStoreProvider),
-      codeLoader: plugin.codeRevision == null ? null : () => _ref.read(metaversePluginStoreProvider).readCodeRevision(plugin.id, plugin.codeRevision!),
+      codeBundleLoader: plugin.codeRevision == null ? null : () => _ref.read(metaversePluginStoreProvider).readCodeBundleRevision(plugin.id, plugin.codeRevision!),
       network: _ref.read(metaversePluginNetworkProvider),
       dohNetwork: _ref.read(_pluginDohNetworkProvider),
       canSuggestDoh: () => !NetworkSettingsService.instance.current.dohEnabled,

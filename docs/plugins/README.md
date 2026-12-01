@@ -157,7 +157,7 @@ schema 10 起支持 `requiredFeatures`，市场索引必须与包内集合一致
 dart run tool/pack_metaverse_plugin.dart path/to/my-plugin build/my-plugin.fluxplugin
 ```
 
-也可将三个文件部署到同一 HTTPS 目录，从应用导入 `plugin.json` 地址。`.fluxplugin` 是包含 `manifest` 和 `files` 的 UTF-8 JSON；客户端检查资源路径、大小、清单及 RFW 引用。新 TypeScript 项目优先使用独立 CLI。
+也可将三个文件部署到同一 HTTPS 目录，从应用导入 `plugin.json` 地址。`.fluxplugin` 是包含 `manifest` 和 `files` 的 UTF-8 JSON；客户端检查资源路径、大小、清单及 RFW 引用。可另带 `assets` 映射携带图片素材，在界面里以 `asset:<名称>` 引用（见[原生组件 › 自带素材](components.md#自带素材)）。新 TypeScript 项目优先使用独立 CLI。
 
 ### 文件安装
 

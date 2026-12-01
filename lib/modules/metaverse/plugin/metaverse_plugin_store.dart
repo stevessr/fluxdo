@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../services/storage/secret_store.dart';
 import '../../../services/plugin_image_cache.dart';
+import 'metaverse_plugin_assets.dart';
 import 'metaverse_plugin_manifest.dart';
 import 'metaverse_plugin_permission.dart';
 import 'metaverse_credential.dart';
@@ -107,6 +108,9 @@ class InstalledMetaversePlugin {
 
 /// 插件包的两个代码文件。
 typedef MetaversePluginCode = ({String ui, String script});
+
+/// 代码与其自带素材的同一版本快照。
+typedef MetaversePluginCodeBundle = ({MetaversePluginCode code, MetaversePluginAssetSet assets});
 
 /// 第三方插件的本地持久化。
 ///
@@ -273,47 +277,73 @@ class MetaversePluginStore {
     return Directory(p.join((await _rootDirectory()).path, id));
   }
 
-  static String revisionOf(MetaversePluginCode code) => sha256
-      .convert(utf8.encode(jsonEncode({'ui': code.ui, 'script': code.script})))
+  static String revisionOf(MetaversePluginCode code, [MetaversePluginAssetSet assets = const MetaversePluginAssetSet.empty()]) =>
+      sha256
+      .convert(utf8.encode(jsonEncode({
+        'ui': code.ui,
+        'script': code.script,
+        if (assets.isNotEmpty) 'assets': assets.toJson(),
+      })))
       .toString();
 
-  Future<void> writeCode(String id, MetaversePluginCode code) => _operations.run(id, () async {
+  Future<void> writeCode(String id, MetaversePluginCode code,
+      [MetaversePluginAssetSet assets = const MetaversePluginAssetSet.empty()]) =>
+      _operations.run(id, () async {
     final dir = await _directory(id);
     await dir.create(recursive: true);
-    final revision = revisionOf(code);
+    final revision = revisionOf(code, assets);
     await _atomicWrite(
       File(p.join(dir.path, 'code-$revision.json')),
-      jsonEncode({'ui': code.ui, 'script': code.script}),
+      jsonEncode({
+        'ui': code.ui,
+        'script': code.script,
+        if (assets.isNotEmpty) 'assets': assets.toJson(),
+      }),
     );
     _stagedCode[id] = revision;
   });
 
-  Future<MetaversePluginCode> readCode(String id) async {
+  Future<MetaversePluginCode> readCode(String id) async =>
+      (await readCodeBundle(id)).code;
+
+  /// 代码与自带素材来自同一份已校验的版本文件；旧版本文件没有素材时
+  /// 返回空集合，保持对既有安装的兼容。
+  Future<MetaversePluginCodeBundle> readCodeBundle(String id) async {
     final dir = await _directory(id);
+    // 索引优先：安装持久化中途打开页面时要返回旧版本，暂存修订只作兜底。
     String? revision;
     for (final installed in loadIndex()) {
       if (installed.id == id) revision = installed.codeRevision;
     }
     revision ??= _stagedCode[id];
     if (revision != null) {
-      return readCodeRevision(id, revision);
+      return readCodeBundleRevision(id, revision);
     }
     return (
-      ui: await File(p.join(dir.path, 'ui.rfwtxt')).readAsString(),
-      script: await File(p.join(dir.path, 'main.js')).readAsString(),
+      code: (
+        ui: await File(p.join(dir.path, 'ui.rfwtxt')).readAsString(),
+        script: await File(p.join(dir.path, 'main.js')).readAsString(),
+      ),
+      assets: const MetaversePluginAssetSet.empty(),
     );
   }
 
-  Future<MetaversePluginCode> readCodeRevision(String id, String revision) async {
+  Future<MetaversePluginCodeBundle> readCodeBundleRevision(String id, String revision) async {
     if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(revision)) {
       throw const FormatException('插件代码版本无效');
     }
     final dir = await _directory(id);
     final decoded = jsonDecode(await File(p.join(dir.path, 'code-$revision.json')).readAsString()) as Map<String, dynamic>;
     final code = (ui: decoded['ui'] as String, script: decoded['script'] as String);
-    if (revisionOf(code) != revision) throw const FormatException('插件代码摘要不匹配');
-    return code;
+    final assets = MetaversePluginAssetSet.fromJson(decoded['assets']);
+    if (revisionOf(code, assets) != revision) {
+      throw const FormatException('插件代码摘要不匹配');
+    }
+    return (code: code, assets: assets);
   }
+
+  Future<MetaversePluginCode> readCodeRevision(String id, String revision) async =>
+      (await readCodeBundleRevision(id, revision)).code;
 
   /// 事务在一个同步区间完成，前台与系统后台 isolate 不能覆盖彼此的键。
   Future<T> _dataTransaction<T>(String id, T Function(Database db) run) async {
