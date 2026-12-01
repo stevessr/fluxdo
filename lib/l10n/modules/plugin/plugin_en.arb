@@ -13,5 +13,7 @@
   "externalPlugin_empty": "No compatible installed plugins found",
   "externalPlugin_refresh": "Refresh plugins",
   "externalPlugin_openHint": "Tap to open plugin",
+  "externalPlugin_generator": "StevesSR sticker generator",
+  "externalPlugin_generatorHint": "Generate sticker images in the app and insert them into the editor",
   "externalPlugin_openFailed": "Plugin is unavailable. Refresh and try again."
 }

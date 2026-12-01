@@ -356,6 +356,10 @@
   "metaverse_ldcDesc": "连接账户，开启积分权益",
   "metaverse_ldcReauthSuccess": "LDC 重新授权成功",
   "metaverse_ldcService": "LDC 积分服务",
+  "metaverse_stevessrService": "StevesSR 表情包",
+  "metaverse_stevessrDesc": "离线生成 StevesSR 表情图，可保存或插入编辑器",
+  "metaverse_stevessrOpen": "打开生成器",
+  "metaverse_stevessrEnabled": "已开启 StevesSR 表情包",
   "metaverse_myServices": "我的服务",
   "metaverse_pluginAuthor": "作者 {author} · 版本 {version}",
   "@metaverse_pluginAuthor": {

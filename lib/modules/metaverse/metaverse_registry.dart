@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'builtin/linux_do_balance_services.dart';
+import 'builtin/stevessr_generator_service.dart';
 import 'core/metaverse_service.dart';
 import 'plugin/metaverse_plugin_service.dart';
 import 'plugin/providers/metaverse_plugin_providers.dart';
@@ -9,6 +10,7 @@ import 'plugin/providers/metaverse_plugin_providers.dart';
 const List<MetaverseService> builtinMetaverseServices = [
   LdcMetaverseService(),
   CdkMetaverseService(),
+  StevessrGeneratorMetaverseService(),
 ];
 
 /// 元宇宙里的全部服务：官方服务在前，第三方插件按安装顺序在后。

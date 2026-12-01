@@ -113,6 +113,8 @@ dependencies:
     path: packages/ai_model_manager
   common_ui:
     path: packages/common_ui
+  stevessr_generator:
+    path: packages/stevessr_generator
   m3e_ui:
     path: packages/m3e_ui
   paper_shaders:

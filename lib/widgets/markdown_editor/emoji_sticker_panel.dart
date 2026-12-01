@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:common_ui/common_ui.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../modules/metaverse/builtin/stevessr_generator_service.dart';
 import '../../services/external_plugin_service.dart';
 import 'package:app_icons/app_icons.dart';
 
@@ -87,24 +90,77 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
   double? _pagesBottomPadding;
   List<ExternalPlugin> _externalPlugins = const [];
 
+  /// 官方内置的 StevesSR 生成器是否开启（服务级开关，见元宇宙页）。
+  bool _generatorEnabled = false;
+
+  bool get _showPluginTab =>
+      _generatorEnabled || _externalPlugins.isNotEmpty;
+
+  bool _refreshScheduled = false;
+
   Future<void> _refreshExternalPlugins() async {
-    final plugins = widget.onGeneratedImage == null
+    final enabled = widget.onGeneratedImage != null &&
+        StevessrGeneratorMetaverseService.isEnabledFor(context);
+    // 内置生成器可用时不再发现外部插件 APK：旧机制只作为未开启内置服务时的
+    // 回退入口，避免同一入口出现两份生成器。
+    final plugins = widget.onGeneratedImage == null || enabled
         ? const <ExternalPlugin>[]
         : await ExternalPluginService.instance.installedPlugins();
     if (!mounted) return;
-    final unchanged = plugins.length == _externalPlugins.length &&
+    final unchanged = enabled == _generatorEnabled &&
+        plugins.length == _externalPlugins.length &&
         plugins.asMap().entries.every((entry) =>
             entry.value.id == _externalPlugins[entry.key].id &&
             entry.value.label == _externalPlugins[entry.key].label);
     if (unchanged) return;
-    if (plugins.isEmpty && _currentPage > 1) {
+    final showPluginTab = enabled || plugins.isNotEmpty;
+    if (!showPluginTab && _currentPage > 1) {
       if (_pageController.hasClients) _pageController.jumpToPage(1);
       _currentPage = 1;
     }
     setState(() {
+      _generatorEnabled = enabled;
       _externalPlugins = plugins;
       _pages = null;
     });
+  }
+
+  /// 内置生成器：进程内渲染并直接交给当前 composer，不再经外部 APK。
+  Future<void> _openBuiltinGenerator() async {
+    final image = await StevessrGeneratorMetaverseService.openForInsert(context);
+    if (!mounted || image == null) return;
+    widget.onGeneratedImage?.call(GeneratedPluginImage(
+      bytes: image.bytes,
+      fileName: 'stevessr_generated.${image.extension}',
+    ));
+  }
+
+  Widget _buildPluginPage(double bottomPadding) {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: EdgeInsets.fromLTRB(8, 8, 8, bottomPadding),
+      children: [
+        if (_generatorEnabled)
+          ListTile(
+            leading: AppIcon(AppIcons.stickerOutline, size: 24),
+            title: Text(context.l10n.externalPlugin_generator),
+            subtitle: Text(context.l10n.externalPlugin_generatorHint),
+            trailing: Icon(
+              Symbols.chevron_right_rounded,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            onTap: _openBuiltinGenerator,
+          ),
+        for (final plugin in _externalPlugins)
+          ListTile(
+            leading: const Icon(Icons.extension_rounded),
+            title: Text(plugin.label),
+            subtitle: Text(context.l10n.externalPlugin_openHint),
+            trailing: const Icon(Icons.open_in_new_rounded),
+            onTap: () => _openExternalPlugin(plugin),
+          ),
+      ],
+    );
   }
 
   Future<void> _openExternalPlugin(ExternalPlugin plugin) async {
@@ -124,7 +180,7 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refreshExternalPlugins();
+    if (state == AppLifecycleState.resumed) _scheduleRefresh();
   }
 
   List<Widget> _buildPages(double bottomPadding) {
@@ -144,20 +200,7 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
           compact: widget.compact,
           onDismissRequested: widget.onDismissRequested,
         ),
-        if (_externalPlugins.isNotEmpty)
-          ListView(
-            padding: EdgeInsets.fromLTRB(8, 8, 8, bottomPadding),
-            children: [
-              for (final plugin in _externalPlugins)
-                ListTile(
-                  leading: const Icon(Icons.extension_rounded),
-                  title: Text(plugin.label),
-                  subtitle: Text(context.l10n.externalPlugin_openHint),
-                  trailing: const Icon(Icons.open_in_new_rounded),
-                  onTap: () => _openExternalPlugin(plugin),
-                ),
-            ],
-          ),
+        if (_showPluginTab) _buildPluginPage(bottomPadding),
       ];
     }
     return _pages!;
@@ -171,16 +214,36 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
         widget.onStickerSelected != oldWidget.onStickerSelected) {
       _pages = null;
     }
+    if (widget.onGeneratedImage != oldWidget.onGeneratedImage) {
+      _scheduleRefresh();
+    }
   }
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController();
-    if (ExternalPluginService.isSupported) {
+    if (widget.onGeneratedImage != null) {
       WidgetsBinding.instance.addObserver(this);
-      _refreshExternalPlugins();
     }
+  }
+
+  /// 依赖变化时只安排一次帧后刷新：生成器开关来自 Provider 之外的
+  /// SharedPreferences，需要在首帧后再读，避免在 build 阶段 setState。
+  void _scheduleRefresh() {
+    if (_refreshScheduled) return;
+    _refreshScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _refreshScheduled = false;
+      if (!mounted) return;
+      unawaited(_refreshExternalPlugins());
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (widget.onGeneratedImage != null) _scheduleRefresh();
   }
 
   @override
@@ -391,7 +454,7 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
                         curve: Curves.easeInOut,
                       ),
                     ),
-                    if (_externalPlugins.isNotEmpty) ...[
+                    if (_showPluginTab) ...[
                       const SizedBox(width: gap),
                       _buildTabLabel(
                         theme: theme,

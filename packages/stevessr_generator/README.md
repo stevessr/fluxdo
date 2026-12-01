@@ -2,9 +2,13 @@
 
 Standalone Flutter package containing the StevesSR image generator UI, render model, interactive preview, canvas painter, text layout, character asset/delta decoding, and PNG/WebP/AVIF/JPEG/SVG export. Assets are registered by this package at `assets/images/avater/`; the package does not import FluxDO, its services, or its localization layer.
 
+## 应用内置服务（推荐入口）
+
+生成器同时以 Fluxdo 官方内置服务的形式随应用分发：在「元宇宙 → 内置服务」开启 StevesSR 表情包后，编辑器的表情/表情包面板会出现「插件」分页，直接在应用进程内生成并插入图片。此入口覆盖全部平台，无需安装任何 APK，是首选使用方式。
+
 ## Android 插件安装与入口
 
-Android ARM64 APK 是供 Fluxdo 安装的外部插件包，并非桌面独立应用。安装到设备后：
+Android ARM64 APK 是供 Fluxdo 安装的外部插件包，并非桌面独立应用。内置服务已覆盖其核心能力，该通道仅作为未开启内置服务时的 Android 回退入口。安装到设备后：
 
 1. 在 Fluxdo 的「设置 → 插件」里查看已安装的插件并打开。
 2. 在编辑器的表情/表情包面板里，安装成功后自动出现「插件」分页，可从中启动 StevesSR 表情生成器。

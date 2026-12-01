@@ -13,5 +13,7 @@
   "externalPlugin_empty": "未发现已安装的兼容插件",
   "externalPlugin_refresh": "刷新插件列表",
   "externalPlugin_openHint": "点击打开插件",
+  "externalPlugin_generator": "StevesSR 表情包生成器",
+  "externalPlugin_generatorHint": "在应用内生成表情图并插入编辑器",
   "externalPlugin_openFailed": "插件已卸载或无法启动，请刷新后重试"
 }

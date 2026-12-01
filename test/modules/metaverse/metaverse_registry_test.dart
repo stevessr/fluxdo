@@ -147,7 +147,7 @@ void main() {
 
     final services = container.read(metaverseServicesProvider);
     // 官方服务在前，插件在后。
-    expect(services, hasLength(3));
+    expect(services, hasLength(4));
     expect(services.first.isThirdParty, isFalse);
     expect(services.last.isThirdParty, isTrue);
     expect(services.last.id, 'com.example.points');
@@ -463,7 +463,7 @@ void main() {
     final controller = container.read(metaversePluginsProvider.notifier);
     await controller.install(await package(const {}));
     await controller.remove('com.example.points');
-    expect(container.read(metaverseServicesProvider), hasLength(2));
+    expect(container.read(metaverseServicesProvider), hasLength(3));
     expect(controller.byId('com.example.points'), isNull);
   });
 

@@ -13,5 +13,7 @@
   "externalPlugin_empty": "找不到已安裝的相容外掛程式",
   "externalPlugin_refresh": "重新整理外掛程式",
   "externalPlugin_openHint": "點擊開啟外掛程式",
+  "externalPlugin_generator": "StevesSR 表情包生成器",
+  "externalPlugin_generatorHint": "在應用內生成表情圖並插入編輯器",
   "externalPlugin_openFailed": "外掛程式已移除或無法啟動，請重新整理後重試"
 }

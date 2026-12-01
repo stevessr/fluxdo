@@ -73,3 +73,11 @@ API 1 的通用网络、界面和手填 token 继续兼容。旧服务授权与�
 开发中心 API 示例使用模拟桥。登录、建单与付款回归采用固定响应，实际付款由用户在应用收银台确认。
 
 导航页面贡献和论坛读取使用 schema 11，接口、权限与生命周期见 [API 参考](plugins/api.md#论坛只读接口与原生导航)。列表、动态合并和刷新策略仍属于插件。
+
+## 内置 StevesSR 表情包服务
+
+StevesSR 表情包生成器同时以官方内置服务的形式提供：与 LDC/CDK 一样列在「元宇宙 → 内置服务」，开关按账号作用域保存。开启后编辑器的表情/表情包面板出现「插件」分页，直接在应用进程内打开生成器；生成图通过既有的上传队列插入当前 composer，不依赖外部插件 APK 的 Intent 与 MethodChannel 契约，也没有跨 APK 的临时 URI 授权和文件交接上限。
+
+未开启内置服务时，Android 上已安装的外部插件 APK 仍按原外部插件契约在同一分页中发现与启动；内置服务可用时只展示内置入口，避免同一面板出现两份生成器。外部 APK 通道仅 Android 提供，内置服务覆盖全部平台。
+
+实现位于 `lib/modules/metaverse/builtin/stevessr_generator_service.dart`；生成器本体是独立包 `packages/stevessr_generator`，不 import 应用层。

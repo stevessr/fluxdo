@@ -164,13 +164,9 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
   }
 
   Future<void> _pickBubbleImage() async {
-    FilePickerResult? result;
+    PlatformFile? file;
     try {
-      result = await FilePicker.platform.pickFiles(
-        type: FileType.image,
-        allowMultiple: false,
-        withData: true,
-      );
+      file = await FilePicker.pickFile(type: FileType.image);
     } catch (error) {
       if (mounted) {
         _showMessage('${context.l10n.imageLoadFailed}: $error');
@@ -178,16 +174,13 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
       return;
     }
     if (!mounted) return;
-
-    final file = result?.files.single;
     if (file == null) return;
-    final bytes = file.bytes;
-    if (bytes == null || bytes.isEmpty) {
-      _showMessage(context.l10n.imageLoadFailed);
-      return;
-    }
-    if (bytes.length > _maxBubbleImageBytes) {
-      _showMessage(context.l10n.imageTooLarge);
+    final bytes = await file.readAsBytes();
+    if (!mounted) return;
+    if (bytes.isEmpty || bytes.length > _maxBubbleImageBytes) {
+      _showMessage(bytes.isEmpty
+          ? context.l10n.imageLoadFailed
+          : context.l10n.imageTooLarge);
       return;
     }
 
