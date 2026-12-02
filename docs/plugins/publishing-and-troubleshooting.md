@@ -43,7 +43,7 @@
 
 6. 编辑 `market-entry.json` 的简介、分类、截图和更新说明。权限范围与公钥指纹已从实际包推导，不手工伪造。将条目提交到目录仓库 `entries/`，运行下节校验后提 PR。
 
-稳定渠道不能使用预发布版本号；测试渠道用 `--channel preview`，GitHub Release 同时标为 prerelease。`requiredFeatures` 须与包一致。用户可关闭测试渠道，稳定条目仍须存在。
+稳定渠道不能使用预发布版本号；测试渠道用 `--channel preview`，GitHub Release 同时标为 prerelease。`requiredFeatures` 须与包一致。资源插件的目录条目同时声明 `type: "resources"`，`sha256` 使用完整 `.fluxplugin` ZIP 的摘要。用户可关闭测试渠道，稳定条目仍须存在。
 
 ## 提交到市场
 

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
@@ -80,6 +81,56 @@ void main() {
     expect(svg, contains('data:image/webp;base64,'));
   });
 
+  test('SVG restores a delta using the supplied manifest, base and patch',
+      () async {
+    final base = img.encodeWebP(
+      img.Image(width: 2, height: 2)..clear(img.ColorRgb8(40, 50, 60)),
+      lossless: true,
+    );
+    final patch = img.encodeWebP(
+      img.Image(width: 1, height: 1)..clear(img.ColorRgb8(90, 80, 70)),
+      lossless: true,
+    );
+    final files = {
+      'llm/claude.webp': base,
+      'llm/test_patch.webp': patch,
+      'llm/manifest.json': Uint8List.fromList(utf8.encode(jsonEncode({
+        'characters': {
+          'claude': {
+            'expressions': {
+              'happy': {'asset': 'test_patch.webp', 'x': 1, 'y': 1},
+            },
+          },
+        },
+      }))),
+    };
+    final reads = <String>[];
+    final assets = StevessrCharacterAssets(assetLoader: (path) async {
+      reads.add(path);
+      return files[path]!;
+    });
+    final params = StevessrRenderParams.defaults().copyWith(
+      character: StevessrCharacter.claude,
+      expression: StevessrExpression.happy,
+      format: StevessrFormat.svg,
+    );
+
+    final result = await StevessrExportService.render(
+      params: params,
+      repaintBoundaryKey: GlobalKey(),
+      characterAssets: assets,
+    );
+
+    final match = RegExp(r'data:image/png;base64,([^"]+)').firstMatch(
+      utf8.decode(result.bytes),
+    );
+    expect(match, isNotNull);
+    final restored = img.decodePng(base64Decode(match!.group(1)!))!;
+    expect(restored.getPixel(0, 0).r, 40);
+    expect(restored.getPixel(1, 1).r, 90);
+    expect(reads, unorderedEquals(files.keys));
+  });
+
   test('WebP output is decodable and preserves alpha', () async {
     final bytes = await StevessrExportService.encodeWebpPng(
       makePng(transparent: true),
@@ -91,5 +142,4 @@ void main() {
     expect(decoded.getPixel(0, 0).a.toInt(), 0);
     expect(decoded.getPixel(12, 0).a.toInt(), 255);
   });
-
 }

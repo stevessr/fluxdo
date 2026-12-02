@@ -43,17 +43,19 @@ abstract final class StevessrExportService {
   static Future<StevessrExportedImage> render({
     required StevessrRenderParams params,
     required GlobalKey repaintBoundaryKey,
+    StevessrCharacterAssets? characterAssets,
   }) async {
     final p = params.normalized();
+    final assets = characterAssets ?? StevessrCharacterAssets.bundled;
     switch (p.format) {
       case StevessrFormat.png:
         return StevessrExportedImage(
-          bytes: await _capturePng(p, repaintBoundaryKey),
+          bytes: await _capturePng(p, repaintBoundaryKey, assets),
           extension: 'png',
           mimeType: 'image/png',
         );
       case StevessrFormat.webp:
-        final png = await _capturePng(p, repaintBoundaryKey);
+        final png = await _capturePng(p, repaintBoundaryKey, assets);
         final webp = await encodeWebpPng(png, quality: p.quality);
         return StevessrExportedImage(
           bytes: webp,
@@ -61,7 +63,7 @@ abstract final class StevessrExportService {
           mimeType: 'image/webp',
         );
       case StevessrFormat.avif:
-        final png = await _capturePng(p, repaintBoundaryKey);
+        final png = await _capturePng(p, repaintBoundaryKey, assets);
         final encoded = await encodeAvifPng(png, quality: p.quality);
         return StevessrExportedImage(
           bytes: encoded,
@@ -73,7 +75,7 @@ abstract final class StevessrExportService {
         if (p.transparent || p.background.a < 1) {
           throw StateError('JPEG 不支持透明背景，请选择 PNG、WebP 或 AVIF');
         }
-        final png = await _capturePng(p, repaintBoundaryKey);
+        final png = await _capturePng(p, repaintBoundaryKey, assets);
         final encoded = await encodeJpegPng(png, quality: p.quality);
         return StevessrExportedImage(
           bytes: encoded,
@@ -83,7 +85,7 @@ abstract final class StevessrExportService {
         );
       case StevessrFormat.svg:
         return StevessrExportedImage(
-          bytes: Uint8List.fromList(await _buildSvg(p)),
+          bytes: Uint8List.fromList(await _buildSvg(p, assets)),
           extension: 'svg',
           mimeType: 'image/svg+xml',
         );
@@ -186,21 +188,23 @@ abstract final class StevessrExportService {
   static Future<Uint8List> _capturePng(
     StevessrRenderParams params,
     GlobalKey key,
+    StevessrCharacterAssets assets,
   ) async {
-    if (StevessrCharacterAssets.usesDelta(
+    final characterBytes = await assets.loadCharacter(
       params.character,
       params.expression,
-    )) {
-      final bytes = await StevessrCharacterAssets.load(
-        params.character,
-        params.expression,
-      );
-      final context = key.currentContext;
-      if (context == null || !context.mounted) throw StateError('角色预览已关闭');
-      await precacheImage(MemoryImage(bytes), context);
-      // 等待 FutureBuilder 和图片解码后的下一帧，避免截到空白角色。
-      await WidgetsBinding.instance.endOfFrame;
-    }
+    );
+    final context = key.currentContext;
+    if (context == null || !context.mounted) throw StateError('角色预览已关闭');
+    Object? decodeError;
+    await precacheImage(
+      MemoryImage(characterBytes),
+      context,
+      onError: (error, _) => decodeError = error,
+    );
+    if (decodeError case final error?) throw error;
+    // 等待主图或差分完成绘制，避免截到空白角色。
+    await WidgetsBinding.instance.endOfFrame;
     final boundary = key.currentContext?.findRenderObject();
     if (boundary is! RenderRepaintBoundary || boundary.size.width <= 0) {
       throw StateError('StevesSR 预览尚未完成布局');
@@ -236,9 +240,12 @@ abstract final class StevessrExportService {
     ));
   }
 
-  static Future<List<int>> _buildSvg(StevessrRenderParams p) async {
+  static Future<List<int>> _buildSvg(
+    StevessrRenderParams p,
+    StevessrCharacterAssets assets,
+  ) async {
     final imageBase64 = base64Encode(
-      await StevessrCharacterAssets.load(p.character, p.expression),
+      await assets.loadCharacter(p.character, p.expression),
     );
     final characterMime =
         StevessrCharacterAssets.usesDelta(p.character, p.expression)

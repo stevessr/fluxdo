@@ -233,6 +233,7 @@ class _InstallReview extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final l = context.l10n;
+    final author = l.metaverse_pluginAuthor(manifest.author, manifest.version);
     return ListView(
       controller: controller,
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
@@ -247,7 +248,7 @@ class _InstallReview extends StatelessWidget {
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                l.metaverse_pluginAuthor(manifest.author, manifest.version),
+                manifest.isResourcePack ? '${l.metaverse_resourcePlugin} · $author' : author,
                 style: theme.textTheme.bodySmall,
               ),
             ),
@@ -306,14 +307,22 @@ class _InstallReview extends StatelessWidget {
           ),
           const SizedBox(height: 20),
         ],
-        MetaversePermissionList(manifest: manifest, blocked: blocked, onChanged: onChanged),
-        const SizedBox(height: 20),
-        Text(
-          l.metaverse_pluginWarning,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+        if (manifest.resourcePacks.isNotEmpty)
+          ListTile(
+            leading: const Icon(Symbols.image_rounded),
+            title: Text(l.metaverse_resourceRequirements),
+            subtitle: SelectableText(manifest.resourcePacks.join('\n')),
           ),
-        ),
+        if (!manifest.isResourcePack) ...[
+          MetaversePermissionList(manifest: manifest, blocked: blocked, onChanged: onChanged),
+          const SizedBox(height: 20),
+          Text(
+            l.metaverse_pluginWarning,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -444,6 +453,7 @@ List<String> _approvalLabels(BuildContext context, List<String> changes) {
   final l = context.l10n;
   return changes.map((change) => switch (change.split('.').first) {
     'storage' => l.metaverse_pluginData,
+    'resourcePacks' => l.metaverse_resourceRequirements,
     'network' => l.metaverse_permissionNetwork,
     'identity' => l.metaverse_permissionIdentity,
     'publicImages' => l.metaverse_permissionImages,

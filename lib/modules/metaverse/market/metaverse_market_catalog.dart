@@ -116,6 +116,7 @@ class MetaverseMarketEntry {
     required this.apiVersion,
     required this.source,
     this.icon,
+    this.isResourcePack = false,
     this.requiredFeatures = const [],
     this.channel = 'stable',
     this.withdrawn = false,
@@ -141,6 +142,7 @@ class MetaverseMarketEntry {
       changelog;
   final String? icon;
   final int apiVersion;
+  final bool isResourcePack;
   final List<String> requiredFeatures;
   final List<String> categories, screenshots;
   final String channel, reason;
@@ -153,7 +155,10 @@ class MetaverseMarketEntry {
       'name' => name, 'summary' => summary, 'description' => description, 'changelog' => changelog,
       _ => throw ArgumentError.value(key),
     }, locale);
-  bool get compatible => !withdrawn && MetaversePluginManifest.supportedApiVersions.contains(apiVersion) && PluginFeatures.missing(requiredFeatures).isEmpty;
+  bool get compatible => !withdrawn &&
+      MetaversePluginManifest.supportedApiVersions.contains(apiVersion) &&
+      PluginFeatures.missing(requiredFeatures).isEmpty &&
+      (!isResourcePack || requiredFeatures.contains(PluginFeature.resourcePlugins.name));
   bool newerThan(String installed) =>
       PluginVersion.parse(version).compareTo(PluginVersion.parse(installed)) >
       0;
@@ -162,6 +167,7 @@ class MetaverseMarketEntry {
   bool matchesPackage(MetaversePluginPackage package) =>
       package.source == source.id && package.manifest.id == id &&
       package.manifest.version == version && package.manifest.apiVersion == apiVersion &&
+      package.manifest.isResourcePack == isResourcePack &&
       package.manifest.requiredFeatures.toSet().length == requiredFeatures.toSet().length &&
       package.manifest.requiredFeatures.toSet().containsAll(requiredFeatures) &&
       (permissionsSummary == null || permissionsSummary!.matches(package.manifest)) &&
@@ -233,6 +239,7 @@ class MetaverseMarketEntry {
       packageUrl: MetaverseMarketSource.httpsUri(text('packageUrl')).toString(),
       sha256: digest,
       apiVersion: api,
+      isResourcePack: value['type'] == MetaversePluginManifest.resourcePackType,
       requiredFeatures: PluginFeatures.parse(value['requiredFeatures']),
       categories: strings('categories'),
       screenshots: screenshots,

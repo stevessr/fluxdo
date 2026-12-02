@@ -58,7 +58,7 @@ widget SearchPage = PageLayout(
 | `Button` | `label`、`icon`、`variant`、`enabled: true`、`loading: false`、`fullWidth: false` | `onPressed`。variant 支持 tonal、outlined、text，默认填充按钮。loading 时显示进度并禁用；fullWidth 填满父级分配的宽度，在 Row 中应包入 Expanded |
 | `IconButton` | `icon`、可选 `child`、`tooltip`、`enabled: true`、`loading: false`、可选 `selected` | `onPressed`。加载或禁用时不能点击；选中图标使用实心填充。`iconButtonContent` 能力允许用 `child` 替换图标，例如 `Avatar(size: 28)`，保留按钮触区、提示、键盘焦点和禁用语义。未知图标使用 extension，省略回调时禁用 |
 | `Symbol` | `name`、`size`、`color` | 未知图标使用 extension |
-| `Image` | `url`、`width`、`height`、`fit: cover`、`radius: 0`、`preview: false` | 支持 `asset:<名称>` 引用包自带素材（见下文「自带素材」）；其余 HTTPS 匿名加载，跳转逐跳校验图片权限，HTTP 地址先升级 HTTPS。支持位图和静态 SVG，失败后可点击重试。响应最多 16 MiB，位图解码尺寸受组件限制 |
+| `Image` | `url`、`width`、`height`、`fit: cover`、`radius: 0`、`preview: false` | 支持 `asset:<名称>` 以及 `asset:<资源插件 ID>/<路径>` 引用已安装的图片素材；其余 HTTPS 匿名加载，跳转逐跳校验图片权限，HTTP 地址先升级 HTTPS。支持位图和静态 SVG，失败后可点击重试。响应最多 16 MiB，位图解码尺寸受组件限制 |
 | `Statistics` | `items: [{value, label}]`，最多 12 项；`loading: false` | 数字与标签自动分列，大字与窄屏换行。加载时保留已提供的标签，数值用匹配字体行高的骨架占位；提前传入条目和标签可保持列数与布局稳定，不把未知值当作 0。无内置点击行为，可放在整卡入口中 |
 | `Amount` | `value`、`unit`、`original`、`style: titleLarge`、`color` | 主题金额，原值删除线，空间不足时换行；值由插件格式化 |
 | `QuantityInput` | `value`、`min: 1`、`max: 9999`、`enabled: true` | `onChanged` 回传 `{value: number}`，边界禁用增减；脚本回写 value |
@@ -238,7 +238,7 @@ widget Market = GridPage(layout: "equalHeight", minTileWidth: 150.0,
 
 `PageLayout`、`ListPage`、`DetailPage`、`GridPage` 的 `toolbar` 固定在内容区上方，适合搜索和分类。普通 `header` 随列表滚动。工具区最高占页面 45%，大字下内部可滚动；`footer` / `actions` 放主要操作。有界页面中底栏使用主题表面与轻量顶边，实际高度为零时不留线或额外空白；页面背景和键盘安全区由宿主管理。
 
-`Image(preview: true)` 和 Markdown 图片点击后使用应用公共图片查看器，支持双击缩放、拖动关闭、保存及平台支持的分享操作。首次预览复用图片现有的加载请求，重试仍通过插件的图片权限与网络出口；查看器和导出操作只消费图片字节，不另行按 URL 下载或附带论坛凭据。SVG 以静态位图预览和导出，不执行脚本或加载外链子资源。上述展示能力需要声明 `requiredFeatures: ["contentPresentation"]`。
+`Image(preview: true)` 和 Markdown 图片点击后使用应用公共图片查看器，支持双击缩放、拖动关闭、保存及平台支持的分享操作。首次预览复用图片现有的加载请求，网络图片重试仍通过插件的图片权限与网络出口，本地素材重试时重新读取；查看器和导出操作只消费图片字节，不另行按 URL 下载或附带论坛凭据。SVG 以静态位图预览和导出，不执行脚本或加载外链子资源。上述展示能力需要声明 `requiredFeatures: ["contentPresentation"]`。
 
 正式安装的插件不必自行保存图片。`Image`、`Avatar` 和 Markdown 里的图片共用宿主缓存，按插件来源和当前账号隔离；重新打开页面或应用时，未过期的图片可直接显示。宿主先核对图片权限，命中时不做网络请求。默认保留 24 小时，有效期服从服务器且最长 7 天。带查询参数的地址（可能含临时签名）、经过重定向的响应以及要求 `no-store`、`no-cache` 或 `private` 的响应只复用正在进行的请求。手动重试会重新下载。清除插件数据或卸载会移除该插件的图片；设置里的「外部图片」可一次清理所有插件图片。此机制不缓存脚本的 `fetch` 响应。
 
@@ -253,14 +253,38 @@ widget Market = GridPage(layout: "equalHeight", minTileWidth: 150.0,
 
 页面滚动区延伸至系统手势区域，末尾 padding 保护最后一项；固定底部操作在手势区域上方。
 
-### 自带素材
+### 图片素材
 
-`.fluxplugin` 可携带一个可选的 `assets` 对象：键为素材名（`[a-z0-9][a-z0-9_.-]{0,63}`），值为图片文件的 base64（PNG、JPEG、WebP 或 SVG）。上限为单文件 512 KiB、总量 2 MiB、最多 32 个，这些字节计入整包 2 MiB 限制——素材较大的插件应改用 HTTPS 图片并声明 `publicImages`。
+脚本包的 `assets` 可收录少量内嵌图片，键为素材名，值为图片的 base64。`Image(url: "asset:banner")` 和 `Avatar(url: "asset:avatar")` 按当前脚本版本读取。打包器以图片文件去除扩展名后的名称作为键。素材的编码体积计入脚本包的 2 MiB 上限。
 
-界面里 `Image(url: "asset:banner")`、`Avatar(url: "asset:avatar")` 直接从已安装包读取，不消耗网络权限，也没有缓存过期问题；素材跟随代码版本保存，更新插件即整体替换，卸载即清除。`asset:` 仅被 `Image` 与 `Avatar` 识别，`Markdown` 里的图片仍须为 HTTPS。`assets` 不参与发布者签名的既有载荷，市场分发依赖整包摘要校验；对素材完整性有更高要求时继续用 HTTPS 源。
+### 独立资源插件
 
-官方打包器 `dart run tool/pack_metaverse_plugin.dart <目录> <输出>` 会自动把插件目录下 `assets/` 内的文件（不含子目录，文件名去掉扩展名作为素材名）编入包。远程清单分发（`pages[].navigation` 同源的 ui/script 两个文件）不携带素材。
-空的底部插槽不会保留操作栏间距。普通声明式页面由宿主提供安全间距，不需要再包整页 SafeArea。
+多个插件可以共用一个资源包。资源插件用 `.fluxplugin` 扩展名，ZIP 中放置根目录的 `plugin.json` 和 `assets/` 下的素材。清单采用以下结构。
+
+```json
+{
+  "type": "resources",
+  "schema": 12,
+  "apiVersion": 2,
+  "requiredFeatures": ["resourcePlugins"],
+  "id": "com.example.artwork",
+  "name": "示例素材",
+  "version": "1.0.0",
+  "author": "示例作者"
+}
+```
+
+资源包只接受发布元数据及静态文件。ZIP 条目使用 `Stored`，保留素材的相对路径及文件扩展名。支持 UTF-8 文件名及子目录，最多 512 个文件，单个素材最多 8 MiB，整包最多 96 MiB。宿主保留已校验的归档，按相对路径读取单个条目。
+
+```sh
+dart run tool/pack_metaverse_plugin.dart path/to/artwork build/artwork.fluxplugin
+```
+
+脚本插件在自己的清单中声明 `requiredFeatures: ["resourcePlugins"]` 和 `resourcePacks: ["com.example.artwork"]`，再通过 `Image(url: "asset:com.example.artwork/characters/示例.webp")` 或 `Avatar` 引用图片。路径从资源包的 `assets/` 起算并区分大小写。资源图使用本地读取，缺失素材或资源包停用、卸载后重新加载时显示占位。开发预览也可读取本机已启用的资源插件。脚本获得的是界面引用，原生服务可以按资源插件 ID 读取文件字节。Markdown 图片继续使用其网络图片入口。
+
+资源插件可通过文件、HTTPS `.fluxplugin` 地址或市场单独安装，在插件管理里启用、停用、更新及移除。资源包安装确认后即可使用。此类包没有脚本引擎、页面和应用集成授权。签名包的签名覆盖资源路径和内容。详见[发布者信任](automatic-updates.md#发布者信任)。
+
+空的底部插槽不会保留操作栏间距。普通声明式页面由宿主提供安全间距。
 
 ### 时间线
 

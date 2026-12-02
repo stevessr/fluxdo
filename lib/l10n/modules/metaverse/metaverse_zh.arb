@@ -360,6 +360,11 @@
   "metaverse_stevessrDesc": "离线生成 StevesSR 表情图，可保存或插入编辑器",
   "metaverse_stevessrOpen": "打开生成器",
   "metaverse_stevessrEnabled": "已开启 StevesSR 表情包",
+  "metaverse_resourcePlugin": "资源插件",
+  "metaverse_resourceRequirements": "依赖的资源插件",
+  "metaverse_stevessrResourcesRequired": "安装 StevesSR 素材后即可离线生成表情图。",
+  "metaverse_stevessrResourcesDisabled": "开启 StevesSR 素材插件后即可使用生成器。",
+  "metaverse_stevessrInstallResources": "下载安装素材",
   "metaverse_myServices": "我的服务",
   "metaverse_pluginAuthor": "作者 {author} · 版本 {version}",
   "@metaverse_pluginAuthor": {
@@ -399,7 +404,7 @@
     }
   },
   "metaverse_pluginLoadFailed": "服务加载失败",
-  "metaverse_pluginManifestUrl": "清单地址",
+  "metaverse_pluginManifestUrl": "插件地址",
   "metaverse_pluginOpen": "打开",
   "metaverse_pluginPermIdentity": "读取你的论坛用户名",
   "metaverse_pluginPermLinks": "接管帖子中指向以下站点的链接",

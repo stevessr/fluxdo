@@ -21,6 +21,7 @@ extension MetaverseApprovalChange on MetaversePluginManifest {
       changes.add('storage');
     }
     if (!hosts(networkHosts, old.networkHosts)) changes.add('network');
+    if (!old.resourcePacks.containsAll(resourcePacks)) changes.add('resourcePacks');
     if (identity && !old.identity) changes.add('identity');
     if (publicImages && !old.publicImages) changes.add('publicImages');
     if (webLogin != null && webLogin != old.webLogin) changes.add('webLogin');
@@ -71,6 +72,7 @@ extension MetaverseApprovalChange on MetaversePluginManifest {
   }
 
   bool canUpdateWithoutApproval(MetaversePluginManifest old) =>
+      isResourcePack == old.isResourcePack &&
       apiVersion == old.apiVersion &&
       runtimeSupported &&
       expandedApprovalFrom(old).isEmpty;

@@ -122,6 +122,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
   MetaversePluginHost({
     required this.manifest,
     required this._store,
+    this._resourceStore,
     required this._network,
     this.dohNetwork,
     this.canSuggestDoh,
@@ -187,6 +188,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
     }
   }
   final MetaversePluginStore _store;
+  final MetaversePluginStore? _resourceStore;
   final MetaversePluginNetwork _network;
   late final _credentials = MetaverseCredentialManager(manifest, _store, _network);
   final MetaversePluginNetwork? dohNetwork;
@@ -474,7 +476,7 @@ class MetaversePluginHost implements MetaversePluginBridge {
     var stage = 'prepare';
     try {
       await _delegate.prepareStart();
-      if (!manifest.runtimeSupported) {
+      if (manifest.isResourcePack || !manifest.runtimeSupported) {
         throw const MetaversePluginCallException('plugin_api_upgrade_required');
       }
       stage = 'read_code';
@@ -487,8 +489,8 @@ class MetaversePluginHost implements MetaversePluginBridge {
                 ));
       final bundle = await bundleLoader();
       final code = bundle.code;
-      _bundledAssets = bundle.assets;
       if (generation != _generation) throw const PluginOperationCancelled();
+      _bundledAssets = bundle.assets;
       _storageMigrationScript = code.script;
       stage = 'validate_ui';
       final library = _taskActive == null ? MetaversePluginInstaller.validateUi(manifest, code.ui) : null;
@@ -530,12 +532,23 @@ class MetaversePluginHost implements MetaversePluginBridge {
             },
           ));
       }
+      final resourcePacks = manifest.resourcePacks;
+      Future<Uint8List?> loadPackAsset(String packId, String path) async {
+        if (generation != _generation || account != _delegate.currentAccountId() ||
+            !resourcePacks.contains(packId)) {
+          return null;
+        }
+        final bytes = await (_resourceStore ?? _store).readResourceAsset(packId, path);
+        if (generation != _generation || account != _delegate.currentAccountId()) return null;
+        return bytes;
+      }
       _widgets = Runtime()
         ..update(
           metaverseWidgetLibraryName,
           createMetaverseWidgetLibrary(
             loadImage: image, reloadImage: (uri) => image(uri, reload: true),
             loadAsset: (name) async => _bundledAssets.resolve(name),
+            loadPackAsset: resourcePacks.isEmpty ? null : loadPackAsset,
           ),
         )
         ..update(metaversePluginLibraryName, library);

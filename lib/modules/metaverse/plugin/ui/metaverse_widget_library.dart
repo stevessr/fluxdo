@@ -91,11 +91,12 @@ LocalWidgetLibrary createMetaverseWidgetLibrary({
   required Future<Uint8List> Function(Uri) loadImage,
   Future<Uint8List> Function(Uri)? reloadImage,
   Future<Uint8List?> Function(String)? loadAsset,
+  Future<Uint8List?> Function(String, String)? loadPackAsset,
 }) {
   final core = createCoreWidgets().widgets;
   return LocalWidgetLibrary({
     for (final name in _allowedCoreWidgets) name: core[name]!,
-    ..._hostWidgets(loadImage, reloadImage, loadAsset),
+    ..._hostWidgets(loadImage, reloadImage, loadAsset, loadPackAsset),
   });
 }
 
@@ -260,6 +261,7 @@ Map<String, LocalWidgetBuilder> _hostWidgets(
   Future<Uint8List> Function(Uri) loadImage, [
   Future<Uint8List> Function(Uri)? reloadImage,
   Future<Uint8List?> Function(String)? loadAsset,
+  Future<Uint8List?> Function(String, String)? loadPackAsset,
 ]) => {
   ..._pageWidgets(),
   'GridPage': _buildGridPage,
@@ -358,6 +360,7 @@ Map<String, LocalWidgetBuilder> _hostWidgets(
     final count = source.v<int>(['count']) ?? 0;
     final avatar = Semantics(label: name, image: true, child: ClipOval(child: _PluginImage(
       loadAsset: loadAsset,
+      loadPackAsset: loadPackAsset,
       url: source.v<String>(['url']) ?? '', width: size, height: size, fit: BoxFit.cover,
       radius: BorderRadius.zero, load: loadImage, reload: reloadImage, fallback: fallback)));
     return count > 0 ? Badge.count(count: count, maxCount: 99, child: avatar) : avatar;
@@ -541,6 +544,7 @@ Map<String, LocalWidgetBuilder> _hostWidgets(
 
   'Image': (context, source) => _PluginImage(
     loadAsset: loadAsset,
+    loadPackAsset: loadPackAsset,
     preview: source.v<bool>(['preview']) == true,
     url: source.v<String>(['url']) ?? '',
     width: _number(source, ['width']),
@@ -958,6 +962,7 @@ class _PluginImage extends StatefulWidget {
     required this.radius,
     required this.load,
     this.loadAsset,
+    this.loadPackAsset,
     this.reload,
     this.fallback,
     this.preview = false,
@@ -972,6 +977,7 @@ class _PluginImage extends StatefulWidget {
 
   /// `asset:<名称>` 引用的包自带素材读取器；为空时素材 URL 视为无效。
   final Future<Uint8List?> Function(String)? loadAsset;
+  final Future<Uint8List?> Function(String, String)? loadPackAsset;
   final Future<Uint8List> Function(Uri)? reload;
   @override
   State<_PluginImage> createState() => _PluginImageState();
@@ -991,18 +997,17 @@ class _PluginImageState extends State<_PluginImage> {
   Future<void> _openPreview() async {
     if (_previewOpen) return;
     var request = _request;
-    if (request == null) return;
-    final uri = Uri.parse(widget.url);
-    final reload = widget.reload ?? widget.load;
+    final reload = _imageLoader(retry: true);
+    if (request == null || reload == null) return;
     _previewOpen = true;
     try {
       await ImageViewerPage.openWithLoader(
         context,
         loadImage: () {
-          // 首次查看共享已经发出的请求，重试仍须经过原来的权限和网络出口。
+          // 首次查看共享已发请求，重试使用相同的素材入口。
           final initial = request;
           request = null;
-          return initial ?? reload(uri);
+          return initial ?? reload();
         },
       );
     } finally {
@@ -1010,24 +1015,34 @@ class _PluginImageState extends State<_PluginImage> {
     }
   }
 
+  Future<Uint8List> Function()? _imageLoader({required bool retry}) {
+    final url = widget.url;
+    if (url.startsWith('asset:')) {
+      final packLoader = widget.loadPackAsset;
+      final separator = url.indexOf('/');
+      if (separator > 'asset:'.length && packLoader != null) {
+        final id = url.substring('asset:'.length, separator);
+        final path = url.substring(separator + 1);
+        return () async => await packLoader(id, path) ??
+            (throw StateError('资源插件素材不可用'));
+      }
+      final assetLoader = widget.loadAsset;
+      final name = metaverseAssetNameOf(url);
+      if (assetLoader != null && name != null) {
+        return () async => await assetLoader(name) ??
+            (throw StateError('插件未声明素材'));
+      }
+      return null;
+    }
+    final uri = Uri.tryParse(url);
+    final loader = retry ? widget.reload ?? widget.load : widget.load;
+    return uri != null && (uri.scheme == 'https' || uri.scheme == 'http')
+        ? () => loader(uri) : null;
+  }
+
   void _update({bool retry = false}) {
     _svg = null;
-    final asset = _pluginAssetUrl.firstMatch(widget.url);
-    if (asset != null) {
-      // 自带素材：不经过网络权限；素材与代码同版本保存，重试直接重读。
-      final loader = widget.loadAsset;
-      _request = loader == null
-          ? null
-          : loader(asset.group(1)!).then(
-              (bytes) =>
-                  bytes ?? (throw StateError('插件未声明素材 ${asset.group(1)}')),
-            );
-      return;
-    }
-    final uri = Uri.tryParse(widget.url);
-    _request = uri != null && (uri.scheme == 'https' || uri.scheme == 'http')
-        ? (retry ? widget.reload ?? widget.load : widget.load)(uri)
-        : null;
+    _request = _imageLoader(retry: retry)?.call();
   }
 
   @override
@@ -1039,7 +1054,10 @@ class _PluginImageState extends State<_PluginImage> {
   @override
   void didUpdateWidget(_PluginImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url || oldWidget.load != widget.load) _update();
+    if (oldWidget.url != widget.url || oldWidget.load != widget.load ||
+        oldWidget.loadAsset != widget.loadAsset || oldWidget.loadPackAsset != widget.loadPackAsset) {
+      _update();
+    }
   }
 
   @override

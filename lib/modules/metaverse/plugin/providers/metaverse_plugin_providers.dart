@@ -201,21 +201,25 @@ class MetaversePluginsController
   Future<bool> installAutomatic(MetaversePluginPackage package,
       InstalledMetaversePlugin expected, bool Function() canApply) => _mutations.run('index', () async {
     bool valid() => identical(byId(expected.id), expected) && canApply() &&
+        package.manifest.isResourcePack == (package.resourceArchive != null) &&
         package.canUpdateIdentityWithoutApproval(expected) &&
         package.manifest.runtimeSupported && package.manifest.canUpdateWithoutApproval(expected.manifest) &&
         package.manifest.apiVersion == expected.manifest.apiVersion &&
         PluginVersion.parse(package.manifest.version).compareTo(PluginVersion.parse(expected.manifest.version)) > 0;
     if (!valid()) return false;
     final status = await _store.releaseStatus(expected.id);
-    if ((status['rejected'] as List? ?? []).contains(MetaversePluginStore.revisionOf(package.code, package.assets))) {
+    final revision = package.revision;
+    if ((status['rejected'] as List? ?? []).contains(revision)) {
       throw const MetaversePluginCallException('update_rejected_version');
     }
-    await _store.writeCode(expected.id, package.code, package.assets);
-    if (!valid()) return false;
+    if (!package.manifest.isResourcePack) {
+      await _writePackage(package);
+      if (!valid()) return false;
+    }
     final next = InstalledMetaversePlugin(manifest: package.manifest, source: expected.source,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
-      codeRevision: MetaversePluginStore.revisionOf(package.code, package.assets), enabled: expected.enabled,
+      codeRevision: revision, enabled: expected.enabled,
       suspendedReason: expected.suspendedReason, blockedPermissions: expected.blockedPermissions);
     final control = expected.manifest.tasks.isEmpty ? null : await ref.read(metaverseTaskStoreProvider.future);
     if (!valid()) return false;
@@ -223,6 +227,7 @@ class MetaversePluginsController
     if (control != null && hold == null) return false;
     try {
       await _prepareRelease(expected, next, package);
+      if (package.manifest.isResourcePack) await _writePackage(package);
       await _replace(next, publishGuard: () {
         if (!valid() || (control != null && !control.updateHeld(expected.id, hold!))) throw const PluginOperationCancelled();
       });
@@ -235,7 +240,10 @@ class MetaversePluginsController
     finally {
       try {
         final installed = byId(expected.id);
-        if (installed != null) await _store.settleRelease(installed);
+        if (installed != null) {
+          await _store.settleRelease(installed);
+          if (package.manifest.isResourcePack) await _store.pruneCode(installed);
+        }
       } finally { if (hold != null) control!.releaseUpdate(expected.id, hold); }
     }
   });
@@ -257,7 +265,8 @@ class MetaversePluginsController
   Future<void> restoreBackup(MetaversePluginPackage package, Map<String, dynamic> backup,
       Map<MetaversePluginPermission, bool> choices) => _mutations.run('index', () async {
     final old = MetaversePluginManifest.parse(backup['manifest'], reservedHosts: _store.reservedHosts, allowLegacyMetadata: true);
-    if (package.manifest.id != old.id || package.source != backup['source'] ||
+    if (package.manifest.id != old.id || package.manifest.isResourcePack != old.isResourcePack ||
+        package.source != backup['source'] ||
         PluginVersion.parse(package.manifest.version).compareTo(PluginVersion.parse(old.version)) < 0) {
       throw const MetaversePluginCallException('restore_source_mismatch');
     }
@@ -369,6 +378,10 @@ class MetaversePluginsController
       );
     }
     final previous = byId(manifest.id);
+    if (manifest.isResourcePack != (package.resourceArchive != null) ||
+        (previous != null && previous.manifest.isResourcePack != manifest.isResourcePack)) {
+      throw const MetaversePluginInstallException('插件包与安装记录类型不匹配');
+    }
     if (previous == null && state.length >= maxPlugins) {
       throw const MetaversePluginInstallException('已达到插件数量上限');
     }
@@ -383,14 +396,16 @@ class MetaversePluginsController
     if (!changedSource && previous?.manifest.apiVersion == 1 && manifest.apiVersion == 2) {
       await _store.importLegacyStorage(manifest.id);
     }
-    await _store.writeCode(manifest.id, package.code, package.assets);
+    if (!manifest.isResourcePack) await _writePackage(package);
     final next = InstalledMetaversePlugin(
       manifest: manifest,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
       source: package.source,
-      codeRevision: MetaversePluginStore.revisionOf(package.code, package.assets),
-      enabled: restoreData == null && !changedSource && (previous?.enabled ?? false),
+      codeRevision: package.revision,
+      enabled: manifest.isResourcePack
+          ? (previous?.enabled ?? true)
+          : restoreData == null && !changedSource && (previous?.enabled ?? false),
       blockedPermissions: blocked,
     );
     final control = previous != null && _usesTaskControl(previous)
@@ -414,6 +429,7 @@ class MetaversePluginsController
       if (previous != null && previous.allows(MetaversePluginPermission.serviceAccount) != next.allows(MetaversePluginPermission.serviceAccount)) {
         await _store.deleteToken(manifest.id);
       }
+      if (manifest.isResourcePack) await _writePackage(package);
       await _replace(next, publishGuard: guard);
       await _store.settleRelease(next);
       if (previous != null && (changedSource || changedPermissions || restoreData != null)) {
@@ -423,17 +439,32 @@ class MetaversePluginsController
     } finally {
       try {
         final installed = byId(manifest.id);
-        if (installed != null) await _store.settleRelease(installed);
+        if (installed != null) {
+          await _store.settleRelease(installed);
+          if (manifest.isResourcePack) await _store.pruneCode(installed);
+        } else if (manifest.isResourcePack) {
+          await _store.deleteFiles(manifest.id);
+        }
       } finally { if (hold != null) control!.releaseUpdate(manifest.id, hold); }
     }
     if (previous != null && !changedSource) await _pruneCredentials(previous.manifest, manifest);
-    await _store.pruneCode(next);
+    if (!manifest.isResourcePack) await _store.pruneCode(next);
     return byId(manifest.id)!;
   }
+
+  Future<void> _writePackage(MetaversePluginPackage package) =>
+      switch (package.resourceArchive) {
+        final archive? => _store.writeResourceArchive(package.manifest.id, archive),
+        null => _store.writeCode(package.manifest.id, package.code, package.assets),
+      };
 
   Future<void> _prepareRelease(InstalledMetaversePlugin previous, InstalledMetaversePlugin next,
       MetaversePluginPackage package) async {
     await _store.settleRelease(previous);
+    if (next.manifest.isResourcePack) {
+      await _store.prepareRelease(previous, next, {});
+      return;
+    }
     var data = await migrateMetaverseData(package: package, fromVersion: previous.manifest.dataVersion,
       data: await _store.readStorage(previous.id), engineFactory: ref.read(metaverseScriptEngineFactoryProvider));
     data = await migrateMetaverseAccountPartitions(package: package, data: data,
@@ -536,6 +567,7 @@ class MetaversePluginsController
   Future<void> _signOutAll() async {
     ref.read(metaversePluginHostsProvider).shutdownAll();
     for (final plugin in [...state]) {
+      if (plugin.manifest.isResourcePack) continue;
       await _revokeTasks(plugin);
       await _store.deleteToken(plugin.id);
       if (plugin.enabled) {
@@ -637,7 +669,7 @@ class MetaversePluginHosts with WidgetsBindingObserver {
   /// 取（必要时创建）某个插件的运行实例。
   MetaversePluginHost hostFor(InstalledMetaversePlugin requested) {
     final plugin = _ref.read(metaversePluginsProvider.notifier).byId(requested.id);
-    if (plugin == null || !plugin.enabled || plugin.suspendedReason != null) {
+    if (plugin == null || plugin.manifest.isResourcePack || !plugin.enabled || plugin.suspendedReason != null) {
       throw const PluginOperationCancelled();
     }
     final existing = _hosts[plugin.id];
@@ -1025,6 +1057,7 @@ MetaversePluginHost createDevelopmentPluginHost(Ref ref, {
   required void Function(String) suspended,
 }) => MetaversePluginHost(
   manifest: manifest, store: store, blockedPermissions: blockedPermissions,
+  resourceStore: ref.read(metaversePluginStoreProvider),
   network: ref.read(metaversePluginNetworkProvider),
   engineFactory: engineFactory, codeLoader: codeLoader,
   delegate: _HostDelegate(ref, manifest, developmentStore: store,

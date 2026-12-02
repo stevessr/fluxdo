@@ -53,7 +53,8 @@ class MetaversePluginBackup {
         'publisherKey': ?plugin.publisherKey,
         'autoUpdate': MetaverseUpdateStore(root).snapshot().allows(plugin),
         'preferences': preferences,
-        'presentation': {'order': layout.indexWhere((item) => item.id == plugin.id),
+        if (!plugin.manifest.isResourcePack)
+          'presentation': {'order': layout.indexWhere((item) => item.id == plugin.id),
           'visible': layout.firstWhere((item) => item.id == plugin.id).visible},
       });
     }

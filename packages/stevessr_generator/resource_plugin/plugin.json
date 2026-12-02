@@ -1,0 +1,12 @@
+{
+  "id": "com.github.stevessr.stickers.resources",
+  "type": "resources",
+  "schema": 12,
+  "apiVersion": 2,
+  "requiredFeatures": ["resourcePlugins"],
+  "name": "StevesSR 贴图素材",
+  "description": "StevesSR 生成器使用的角色图片和表情差分。",
+  "author": "StevesSR",
+  "version": "0.1.0",
+  "icon": "image"
+}

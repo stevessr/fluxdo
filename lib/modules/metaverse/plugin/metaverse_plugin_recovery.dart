@@ -119,7 +119,7 @@ extension MetaversePluginRecovery on MetaversePluginStore {
                 'previous': prepared['previous'],
                 'target': prepared['target'],
                 'snapshot': prepared['snapshot'],
-                'healthy': false,
+                'healthy': installed.manifest.isResourcePack,
               });
               state.remove('reason');
             }
@@ -176,7 +176,15 @@ extension MetaversePluginRecovery on MetaversePluginStore {
         record.codeRevision == null) {
       return null;
     }
-    await readCodeRevision(record.id, record.codeRevision!);
+    if (record.manifest.isResourcePack) {
+      final file = await _resourceArchiveFile(record.id, record.codeRevision!);
+      if (!await file.exists() || await file.length() > MetaverseResourceArchive.maxBytes ||
+          (await sha256.bind(file.openRead()).first).toString() != record.codeRevision) {
+        return null;
+      }
+    } else {
+      await readCodeRevision(record.id, record.codeRevision!);
+    }
     return record;
   }
 
@@ -237,7 +245,7 @@ extension MetaversePluginRecovery on MetaversePluginStore {
         final directory = await _directory(installed.id);
         await for (final file in directory.list(followLinks: false)) {
           if (file is! File) continue;
-          final match = RegExp(r'^code-([a-f0-9]{64})\.json$')
+          final match = RegExp(r'^(?:code|resources)-([a-f0-9]{64})\.(?:json|fluxplugin)$')
               .firstMatch(p.basename(file.path));
           if (match != null && !keep.contains(match[1])) await file.delete();
         }

@@ -123,7 +123,10 @@ class MetaversePluginManagementPage extends ConsumerWidget {
                   child: MetaversePluginTile(
                     name: plugin.manifest.localizedName(context.l10n.localeName),
                     icon: plugin.manifest.icon,
-                    metadata: '${plugin.manifest.author} · ${plugin.manifest.version}',
+                    metadata: [
+                      if (plugin.manifest.isResourcePack) context.l10n.metaverse_resourcePlugin,
+                      plugin.manifest.author, plugin.manifest.version,
+                    ].join(' · '),
                     status: MetaversePluginStatus(plugin: plugin, report: reports[plugin.id]),
                     trailing: const Icon(Symbols.chevron_right_rounded),
                     onTap: () => Navigator.of(context).push(
@@ -322,9 +325,10 @@ class _PluginSettingsState extends ConsumerState<MetaversePluginSettingsPage> {
                       ListTile(leading: const Icon(Symbols.open_in_new_rounded), title: Text(l.metaverse_openPlugin),
                         trailing: const Icon(Symbols.chevron_right_rounded), onTap: () => MetaversePluginPage.open(context, plugin.id,
                           plugin.manifest.cardPage ?? plugin.manifest.pages.first.id)),
-                    M3eSwitchListTile(title: Text(l.metaverse_showCard),
-                      value: ref.watch(metaverseCardLayoutProvider).where((item) => item.id == plugin.id).firstOrNull?.visible ?? true,
-                      onChanged: _busy ? null : (value) => _run(() => ref.read(metaverseCardLayoutProvider.notifier).setVisible(plugin.id, value))),
+                    if (!plugin.manifest.isResourcePack)
+                      M3eSwitchListTile(title: Text(l.metaverse_showCard),
+                        value: ref.watch(metaverseCardLayoutProvider).where((item) => item.id == plugin.id).firstOrNull?.visible ?? true,
+                        onChanged: _busy ? null : (value) => _run(() => ref.read(metaverseCardLayoutProvider.notifier).setVisible(plugin.id, value))),
                     ListTile(
                       title: Text(
                         l.metaverse_pluginAuthor(
@@ -354,27 +358,29 @@ class _PluginSettingsState extends ConsumerState<MetaversePluginSettingsPage> {
                         trailing: const Icon(Symbols.chevron_right_rounded),
                         onTap: () => Navigator.of(context).push(InteractionPageRoute(builder: (_) => const MetaverseUpdatePage())),
                       ),
-                    ListTile(
-                      leading: const Icon(Symbols.shield_rounded),
-                      title: Text(l.metaverse_permissionSettings),
-                      trailing: const Icon(Symbols.chevron_right_rounded),
-                      onTap: () => Navigator.of(context).push(InteractionPageRoute(
-                        builder: (_) => MetaversePluginPermissionsPage(pluginId: plugin.id),
-                      )),
-                    ),
-                    ListTile(
-                      leading: const Icon(Symbols.receipt_long_rounded),
-                      title: Text(l.metaverse_pluginLogs),
-                      trailing: const Icon(Symbols.chevron_right_rounded),
-                      onTap: () => Navigator.of(context).push(
-                        InteractionPageRoute(
-                          builder: (_) => AppLogsPage(
-                            pluginId: plugin.id,
-                            pluginName: plugin.manifest.localizedName(context.l10n.localeName),
+                    if (!plugin.manifest.isResourcePack) ...[
+                      ListTile(
+                        leading: const Icon(Symbols.shield_rounded),
+                        title: Text(l.metaverse_permissionSettings),
+                        trailing: const Icon(Symbols.chevron_right_rounded),
+                        onTap: () => Navigator.of(context).push(InteractionPageRoute(
+                          builder: (_) => MetaversePluginPermissionsPage(pluginId: plugin.id),
+                        )),
+                      ),
+                      ListTile(
+                        leading: const Icon(Symbols.receipt_long_rounded),
+                        title: Text(l.metaverse_pluginLogs),
+                        trailing: const Icon(Symbols.chevron_right_rounded),
+                        onTap: () => Navigator.of(context).push(
+                          InteractionPageRoute(
+                            builder: (_) => AppLogsPage(
+                              pluginId: plugin.id,
+                              pluginName: plugin.manifest.localizedName(context.l10n.localeName),
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 24),
@@ -413,7 +419,8 @@ class _PluginSettingsState extends ConsumerState<MetaversePluginSettingsPage> {
                       future: _size,
                       builder: (context, snapshot) => ListTile(
                         leading: const Icon(Symbols.storage_rounded),
-                        title: Text(l.metaverse_pluginData),
+                        title: Text(plugin.manifest.isResourcePack
+                            ? l.metaverse_resourcePlugin : l.metaverse_pluginData),
                         subtitle: snapshot.hasData
                             ? Text(
                                 l.metaverse_pluginStorageSize(
@@ -423,11 +430,12 @@ class _PluginSettingsState extends ConsumerState<MetaversePluginSettingsPage> {
                             : null,
                       ),
                     ),
-                    ListTile(
-                      leading: const Icon(Symbols.restart_alt_rounded),
-                      title: Text(l.metaverse_resetPluginData),
-                      onTap: _busy ? null : () => _reset(plugin.manifest.localizedName(context.l10n.localeName)),
-                    ),
+                    if (!plugin.manifest.isResourcePack)
+                      ListTile(
+                        leading: const Icon(Symbols.restart_alt_rounded),
+                        title: Text(l.metaverse_resetPluginData),
+                        onTap: _busy ? null : () => _reset(plugin.manifest.localizedName(context.l10n.localeName)),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 24),

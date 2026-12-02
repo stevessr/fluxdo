@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:common_ui/common_ui.dart';
@@ -6,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/s.dart';
 import '../models/stevessr_render_params.dart';
+import '../services/stevessr_character_assets.dart';
 import '../services/stevessr_export_service.dart';
 import '../widgets/stevessr/stevessr_interactive_preview.dart';
 
@@ -13,10 +15,14 @@ import '../widgets/stevessr/stevessr_interactive_preview.dart';
 class StevessrGeneratorPage extends StatefulWidget {
   const StevessrGeneratorPage({
     super.key,
+    this.assetLoader,
     this.onInsert,
     this.onSave,
     this.onShare,
   });
+
+  /// 读取相对 `assets/images/avater/` 的路径，未指定时读取内置 artwork 包。
+  final Future<Uint8List> Function(String relativePath)? assetLoader;
 
   /// 宿主编辑器可在此接管“生成并插入”；为空时隐藏插入按钮。
   final Future<void> Function(StevessrExportedImage image)? onInsert;
@@ -46,7 +52,8 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
     (1080, 1920),
   ];
 
-  final _repaintBoundaryKey = GlobalKey();
+  GlobalKey _repaintBoundaryKey = GlobalKey();
+  late StevessrCharacterAssets _characterAssets;
   late final TextEditingController _textController;
   late final TextEditingController _widthController;
   late final TextEditingController _heightController;
@@ -74,6 +81,7 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
   @override
   void initState() {
     super.initState();
+    _characterAssets = StevessrCharacterAssets(assetLoader: widget.assetLoader);
     final p = _params;
     _textController = TextEditingController(text: p.text);
     _widthController = TextEditingController(text: '${p.width}');
@@ -101,6 +109,15 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
       text: _colorHex(p.bubbleStroke),
     );
     _textColorController = TextEditingController(text: _colorHex(p.textColor));
+  }
+
+  @override
+  void didUpdateWidget(StevessrGeneratorPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.assetLoader != widget.assetLoader) {
+      _characterAssets = StevessrCharacterAssets(assetLoader: widget.assetLoader);
+      _repaintBoundaryKey = GlobalKey();
+    }
   }
 
   TextEditingController _numberController(num value) {
@@ -145,7 +162,14 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
             (normalized.transparent || normalized.background.a < 1)
         ? normalized.copyWith(format: StevessrFormat.png)
         : normalized;
-    setState(() => _params = safe);
+    setState(() {
+      if (safe.character != _params.character ||
+          safe.expression != _params.expression) {
+        // 切换立绘时让等待中的截图失效，避免截取另一角色或表情。
+        _repaintBoundaryKey = GlobalKey();
+      }
+      _params = safe;
+    });
   }
 
   void _setText(String value) {
@@ -411,6 +435,7 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
         // Discourse upload allowlists may reject SVG or AVIF, and PNG keeps alpha.
         params: insert ? _params.copyWith(format: StevessrFormat.png) : _params,
         repaintBoundaryKey: _repaintBoundaryKey,
+        characterAssets: _characterAssets,
       );
       if (insert && widget.onInsert != null) {
         await widget.onInsert!(image);
@@ -497,6 +522,7 @@ class _StevessrGeneratorPageState extends State<StevessrGeneratorPage> {
                 params: _params,
                 logicalWidth: previewWidth,
                 repaintBoundaryKey: _repaintBoundaryKey,
+                characterAssets: _characterAssets,
                 onCharacterRectChanged: _dragCharacter,
                 onBubbleRectChanged: _dragBubble,
               ),

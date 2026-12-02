@@ -30,6 +30,7 @@ import 'package:fluxdo/modules/ldc_reward/models/ldc_reward_credentials.dart';
 import 'package:fluxdo/modules/ldc_reward/providers/ldc_reward_provider.dart';
 import 'package:fluxdo/modules/ldc_reward/widgets/ldc_reward_config_tile.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_file_service.dart';
+import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_assets.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_store.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_manifest.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_permission.dart';
@@ -108,8 +109,10 @@ class _FixtureCodeStore extends MetaversePluginStore {
   final Directory root;
   MetaversePluginCode? written;
   @override
-  Future<void> writeCode(String id, MetaversePluginCode code) async {
-    await super.writeCode(id, code);
+  Future<void> writeCode(String id, MetaversePluginCode code, [
+    MetaversePluginAssetSet assets = const MetaversePluginAssetSet.empty(),
+  ]) async {
+    await super.writeCode(id, code, assets);
     written = code;
   }
 
@@ -289,6 +292,7 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     var incoming = <String>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'copyFileToCache') throw MissingPluginException();
       if (call.method == 'readFile') return Uint8List.fromList(utf8.encode(bundle));
       final files = incoming;
       incoming = [];

@@ -710,6 +710,13 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
+  stevessr_generator_artwork:
+    dependency: "direct main"
+    description:
+      path: "../assets"
+      relative: true
+    source: path
+    version: "0.1.0"
   stream_channel:
     dependency: transitive
     description:

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stevessr_generator/stevessr_generator.dart';
 
@@ -20,7 +21,8 @@ void main() {
     expect(params.character, StevessrCharacter.original);
   });
 
-  test('package assets load neutral art and restore an expression delta', () async {
+  test('package assets load neutral art and restore an expression delta',
+      () async {
     final neutral = await StevessrCharacterAssets.load(
       StevessrCharacter.original,
       StevessrExpression.neutral,
@@ -35,13 +37,22 @@ void main() {
     expect(happy, isNot(equals(neutral)));
   });
 
-  test('neutral art loads for every packaged character', () async {
+  test('every packaged character loads its own artwork file', () async {
+    final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
     for (final character in StevessrCharacter.values) {
+      final path = '${StevessrCharacterAssets.root}${character.assetPath()}';
+      expect(manifest.listAssets(), contains(path));
+      final bundled = await rootBundle.load(path);
       final bytes = await StevessrCharacterAssets.load(
         character,
         StevessrExpression.neutral,
       );
-      expect(bytes, isNotEmpty, reason: character.assetPath());
+      expect(
+        bytes,
+        bundled.buffer
+            .asUint8List(bundled.offsetInBytes, bundled.lengthInBytes),
+        reason: character.assetPath(),
+      );
     }
   });
 

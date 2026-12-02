@@ -1,5 +1,8 @@
 import 'dart:io';
 import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
 
 import '../../fixtures/metaverse/legacy_storage.dart';
 
@@ -153,6 +156,58 @@ void main() {
     expect(services.last.id, 'com.example.points');
     expect(services.last.isEnabled(container), isFalse);
     expect(services.last.canRemove, isTrue);
+  });
+
+  test('独立资源包经安装、升级、回退及移除，素材始终按已发布版本读取', () async {
+    const id = 'com.example.artwork';
+    const path = 'characters/夏目.webp';
+    final controller = container.read(metaversePluginsProvider.notifier);
+    final store = container.read(metaversePluginStoreProvider);
+    final network = MetaversePluginNetwork();
+    addTearDown(network.dispose);
+    final installer = MetaversePluginInstaller(network: network);
+    Future<MetaversePluginPackage> resources(String version, int marker) async {
+      final manifest = utf8.encode(jsonEncode({
+        'id': id, 'name': '角色素材', 'author': 'example', 'version': version,
+        'type': 'resources', 'schema': 12, 'apiVersion': 2,
+        'requiredFeatures': ['resourcePlugins'],
+      }));
+      final cover = Uint8List(2 * 1024 * 1024 + 1)..[0] = marker;
+      final archive = Archive()
+        ..addFile(ArchiveFile.noCompress('plugin.json', manifest.length, manifest))
+        ..addFile(ArchiveFile.noCompress('assets/$path', cover.length, cover));
+      final bytes = ZipEncoder().encodeBytes(archive);
+      // 读取器可能把 ZIP 的魔数拆到多个流片段。
+      return installer.importBundle(Stream.fromIterable([bytes.sublist(0, 2), bytes.sublist(2)]));
+    }
+
+    final first = await controller.install(await resources('1.0.0', 1));
+    expect(first.manifest.pages, isEmpty);
+    expect(first.enabled, isTrue);
+    expect(store.cardLayout(), isEmpty);
+    expect(container.read(metaverseServicesProvider).any((service) => service.id == id), isFalse);
+    expect((await store.readResourceAsset(id, path))?.first, 1);
+    expect(await store.readResourceAsset(id, '../plugin.json'), isNull);
+    final hosts = container.read(metaversePluginHostsProvider);
+    expect(() => hosts.hostFor(first), throwsA(isA<PluginOperationCancelled>()));
+
+    final second = await controller.install(await resources('1.1.0', 2));
+    expect(second.codeRevision, isNot(first.codeRevision));
+    expect((await store.readResourceAsset(id, path))?.first, 2);
+    expect(await store.readResourceAsset(id, path, revision: first.codeRevision), isNull);
+    await controller.rollback(id, reviewed: true);
+    expect((await store.readResourceAsset(id, path))?.first, 1);
+
+    final backup = await container.read(metaversePluginBackupProvider.future);
+    final snapshot = await backup.export(store);
+    expect(backup.validate(snapshot).single.containsKey('presentation'), isFalse);
+    await controller.signOutAll();
+    expect(controller.byId(id)?.enabled, isTrue);
+    await controller.setEnabled(id, enabled: false);
+    expect(await store.readResourceAsset(id, path), isNull);
+    await controller.remove(id);
+    expect(store.loadIndex(), isEmpty);
+    expect(await Directory('${root.path}/$id').exists(), isFalse);
   });
 
   test('同源 API 升级导出旧记录，切换来源清空全部记录', () async {

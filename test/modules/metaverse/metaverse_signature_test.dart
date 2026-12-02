@@ -1,8 +1,11 @@
 import 'package:fluxdo/modules/metaverse/market/metaverse_market_catalog.dart';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pointycastle/export.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_package_signature.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_installer.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_network.dart';
@@ -47,6 +50,46 @@ void main() {
       isNull,
     );
   });
+  test('独立资源包签名绑定清单、路径和素材摘要', () {
+    final random = FortunaRandom()
+      ..seed(KeyParameter(Uint8List.fromList(List.generate(32, (index) => index))));
+    final generator = RSAKeyGenerator()
+      ..init(ParametersWithRandom(
+        RSAKeyGeneratorParameters(BigInt.from(65537), 2048, 64), random,
+      ));
+    final key = generator.generateKeyPair();
+    final publicKey = key.publicKey;
+    final signer = Signer('SHA-256/RSA')
+      ..init(true, PrivateKeyParameter<RSAPrivateKey>(key.privateKey));
+    String toBase64(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
+    String integer(BigInt value) {
+      final hex = value.toRadixString(16);
+      final padded = hex.length.isOdd ? '0$hex' : hex;
+      return toBase64([
+        for (var i = 0; i < padded.length; i += 2)
+          int.parse(padded.substring(i, i + 2), radix: 16),
+      ]);
+    }
+    String digest(Map<String, dynamic> map) => sha256.convert(utf8.encode(jsonEncode(map))).toString();
+    final manifest = {'id': 'com.example.artwork', 'version': '1.0.0'};
+    final digests = {'cover/夏目.webp': sha256.convert([1, 2, 3]).toString()};
+    final payload = utf8.encode('fluxdo-resources-v1\n${digest(manifest)}\n${digest(digests)}\n');
+    final signature = signer.generateSignature(payload) as RSASignature;
+    final publisher = {
+      'algorithm': 'RSA-SHA256',
+      'key': {'kty': 'RSA', 'n': integer(publicKey.n!), 'e': 'AQAB'},
+      'signature': toBase64(signature.bytes),
+    };
+    expect(MetaversePackageSignature.verifyResources(manifest, digests, publisher), isNotNull);
+    for (final changed in [
+      {'renamed.webp': digests.values.single},
+      {'cover/夏目.webp': sha256.convert([4, 5, 6]).toString()},
+    ]) {
+      expect(() => MetaversePackageSignature.verifyResources(manifest, changed, publisher),
+        throwsFormatException);
+    }
+  });
+
   test('清单、脚本、界面和密钥轮换证明的篡改均被拒绝', () {
     for (final modify in <void Function(Map)>[
       (b) => b['manifest']['name'] = 'changed',

@@ -60,7 +60,8 @@ class _RestoreState extends ConsumerState<MetaverseRestorePage> {
         package = await ref
             .read(metaverseMarketProvider.notifier)
             .download(entry);
-      } else if (Uri.parse(source).path.endsWith('/plugin.json')) {
+      } else if (Uri.parse(source).path.endsWith('/plugin.json') ||
+          Uri.parse(source).path.toLowerCase().endsWith('.fluxplugin')) {
         package = await installer.fetch(source);
       } else {
         if (!mounted) return;

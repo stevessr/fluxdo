@@ -10,6 +10,7 @@ import 'metaverse_plugin_manifest.dart';
 import 'metaverse_plugin_network.dart';
 import 'metaverse_plugin_store.dart';
 import 'metaverse_package_signature.dart';
+import 'metaverse_resource_archive.dart';
 import 'package:fluxdo_plugin_runtime/fluxdo_plugin_runtime.dart';
 
 /// 下载并校验完毕、等待用户确认的插件包。
@@ -21,7 +22,15 @@ class MetaversePluginPackage {
     required this.code,
     this.assets = const MetaversePluginAssetSet.empty(),
     this.signature,
-  });
+  }) : resourceArchive = null;
+
+  const MetaversePluginPackage.resources({
+    required this.manifest,
+    required this.source,
+    required MetaverseResourceArchive this.resourceArchive,
+    this.signature,
+  }) : code = (ui: '', script: ''),
+       assets = const MetaversePluginAssetSet.empty();
 
   final MetaversePluginManifest manifest;
   final String source;
@@ -29,7 +38,11 @@ class MetaversePluginPackage {
 
   /// 包自带素材（base64 已解码），安装后随代码同版本保存。
   final MetaversePluginAssetSet assets;
+  final MetaverseResourceArchive? resourceArchive;
   final MetaversePackageSignature? signature;
+
+  String get revision => resourceArchive?.revision ??
+      MetaversePluginStore.revisionOf(code, assets);
 }
 
 class MetaversePluginInstallException implements Exception {
@@ -63,13 +76,24 @@ class MetaversePluginInstaller {
     Stream<List<int>> stream, {String? source, String? expectedDigest}
   ) async {
     final bytes = BytesBuilder(copy: false);
+    final prefix = <int>[];
+    var limit = maxBundleBytes;
     await for (final chunk in stream) {
-      if (bytes.length + chunk.length > maxBundleBytes) {
+      if (prefix.length < 4) {
+        prefix.addAll(chunk.take(4 - prefix.length));
+        if (MetaverseResourceArchive.hasZipHeader(prefix)) {
+          limit = MetaverseResourceArchive.maxBytes;
+        }
+      }
+      if (chunk.length > limit - bytes.length) {
         throw const MetaversePluginInstallException('插件包过大');
       }
       bytes.add(chunk);
     }
     final raw = bytes.takeBytes();
+    if (MetaverseResourceArchive.hasZipHeader(raw)) {
+      return _importResourceArchive(raw, source: source, expectedDigest: expectedDigest);
+    }
     if (expectedDigest != null && sha256.convert(raw).toString() != expectedDigest) {
       throw const MetaversePluginInstallException('插件包摘要与市场记录不匹配');
     }
@@ -83,6 +107,9 @@ class MetaversePluginInstaller {
       bundle['manifest'],
       reservedHosts: reservedHosts,
     );
+    if (manifest.isResourcePack) {
+      throw const MetaversePluginInstallException('资源插件须使用 ZIP 格式的 .fluxplugin 文件');
+    }
     final files = bundle['files'] as Map<String, dynamic>;
     final MetaversePluginAssetSet assets;
     try {
@@ -93,6 +120,35 @@ class MetaversePluginInstaller {
     final package = _checkedFiles(manifest, files, source ?? 'file:${manifest.id}');
     return MetaversePluginPackage(manifest: package.manifest, source: package.source, code: package.code,
       assets: assets, signature: MetaversePackageSignature.verify(bundle));
+  }
+
+  Future<MetaversePluginPackage> _importResourceArchive(
+    Uint8List bytes, {
+    String? source,
+    String? expectedDigest,
+  }) async {
+    try {
+      final archive = await MetaverseResourceArchive.parse(bytes);
+      if (expectedDigest != null && archive.revision != expectedDigest) {
+        throw const MetaversePluginInstallException('插件包摘要与市场记录不匹配');
+      }
+      final manifest = MetaversePluginManifest.parse(archive.manifest);
+      if (!manifest.isResourcePack) {
+        throw const MetaversePluginInstallException('ZIP 插件包须声明资源类型');
+      }
+      return MetaversePluginPackage.resources(
+        manifest: manifest,
+        source: source ?? 'file:${manifest.id}',
+        resourceArchive: archive,
+        signature: MetaversePackageSignature.verifyResources(
+          archive.manifest, archive.digests, archive.publisher,
+        ),
+      );
+    } on MetaverseManifestException catch (error) {
+      throw MetaversePluginInstallException('清单不合法（$error）');
+    } on FormatException catch (error) {
+      throw MetaversePluginInstallException('资源插件无效（${error.message}）');
+    }
   }
 
   MetaversePluginPackage _checkedFiles(
@@ -115,13 +171,22 @@ class MetaversePluginInstaller {
     );
   }
 
-  /// 远程清单只分发代码，不分发自带素材；需要素材的插件用 .fluxplugin 导入。
+  /// 远程清单分发脚本，.fluxplugin 地址分发完整插件包。
   Future<MetaversePluginPackage> fetch(String manifestUrl) async {
     final source = Uri.tryParse(manifestUrl.trim());
     if (source == null || source.scheme != 'https' || source.host.isEmpty) {
       throw const MetaversePluginInstallException('清单地址须为 https 链接');
     }
     try {
+      if (source.path.toLowerCase().endsWith('.fluxplugin')) {
+        final response = await _network.downloadResource(
+          source, maxBytes: MetaverseResourceArchive.maxBytes,
+        );
+        if (response.status != 200) {
+          throw MetaversePluginInstallException('下载失败（HTTP ${response.status}）');
+        }
+        return await importBundle(Stream.value(response.bytes), source: source.toString());
+      }
       final Object? json;
       try {
         json = jsonDecode(
@@ -135,6 +200,9 @@ class MetaversePluginInstaller {
         reservedHosts: reservedHosts,
       );
 
+      if (manifest.isResourcePack) {
+        throw const MetaversePluginInstallException('请提供完整的资源插件包地址');
+      }
       // 代码文件必须与清单同源：清单路径已限制为相对路径，resolve 不会跨域。
       final ui = await _network.download(
         source.resolve(manifest.uiPath),
@@ -164,6 +232,9 @@ class MetaversePluginInstaller {
     MetaversePluginManifest manifest,
     String ui,
   ) {
+    if (manifest.isResourcePack) {
+      throw const MetaversePluginInstallException('资源插件没有运行界面');
+    }
     final RemoteWidgetLibrary library;
     try {
       library = parseLibraryFile(ui.replaceAll('\r\n', '\n'));

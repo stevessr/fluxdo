@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - 'packages/offline_resources/**'
-      - 'packages/stevessr_generator/assets/**'
       - 'assets/fonts/catalog.json'
       - 'lib/services/fonts/**'
       - 'lib/widgets/common/styled_emoji_image.dart'
@@ -15,7 +14,6 @@ on:
     branches: [main]
     paths:
       - 'packages/offline_resources/**'
-      - 'packages/stevessr_generator/assets/**'
       - 'assets/fonts/catalog.json'
       - 'lib/services/fonts/emoji_font_service.dart'
       - '.github/workflows/offline-font-emoji-pack.yml'

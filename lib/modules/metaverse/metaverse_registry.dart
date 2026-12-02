@@ -18,6 +18,7 @@ final metaverseServicesProvider = Provider<List<MetaverseService>>((ref) {
   final plugins = ref.watch(metaversePluginsProvider);
   return [
     ...builtinMetaverseServices,
-    for (final plugin in plugins) MetaversePluginService(plugin),
+    for (final plugin in plugins)
+      if (!plugin.manifest.isResourcePack) MetaversePluginService(plugin),
   ];
 });

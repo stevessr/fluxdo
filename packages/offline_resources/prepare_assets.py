@@ -127,38 +127,6 @@ def artwork(work):
     print("Artwork counts:", counts)
     return counts
 
-def avatars():
-    """Copy StevesSR generator character art into the pack.
-
-    Sources live in the generator package and are already license-cleared
-    for redistribution inside this repository; the host only ever reads the
-    fixed paths whitelisted in ExternalPluginChannel.AVATAR_PATH.
-    """
-    source = ROOT / "packages/stevessr_generator/assets/images/avater"
-    sets = ("stevessr", "touhou", "llm", "blue_archive", "witch_judgment")
-    counts = {}
-    fingerprint = hashlib.sha256()
-    for name in sets:
-        folder = source / name
-        dest = DEST / "avatars" / name
-        webps = sorted(p for p in folder.glob("*.webp") if p.is_file())
-        if not webps:
-            raise RuntimeError(f"missing generator art set {name}")
-        for p in webps:
-            shutil.copyfile(p, dest / p.name)
-            fingerprint.update(f"{name}/{p.name}:{p.stat().st_size};".encode())
-        counts[name] = len(webps)
-    # Per-set delta manifests keep the same layout as the generator package.
-    for name in sets:
-        manifest = source / name / "manifest.json"
-        if manifest.is_file():
-            shutil.copyfile(manifest, DEST / "avatars" / name / "manifest.json")
-    write(DEST / "avatars" / "manifest.json",
-          json.dumps({"api": 1, "sets": counts,
-                      "revision": fingerprint.hexdigest()}, sort_keys=True).encode())
-    print("Avatar counts:", counts)
-    return counts
-
 def main():
     DEST.mkdir(parents=True, exist_ok=True)
     # A separately distributed resource APK must not rebundle MiSans, whose
@@ -174,9 +142,8 @@ def main():
     subprocess.run(["git", "-C", str(work), "fetch", "--depth=1", "origin", REV], check=True)
     subprocess.run(["git", "-C", str(work), "checkout", "--detach", "FETCH_HEAD"], check=True)
     counts = artwork(work)
-    avatar_counts = avatars()
     write(DEST / "licenses" / "source-notices.md", (ROOT / "docs/emoji-render-styles.md").read_bytes())
-    write(DEST / "pack.json", json.dumps({"api": 1, "artwork_revision": REV, "counts": counts, "avatars": avatar_counts}, sort_keys=True).encode())
+    write(DEST / "pack.json", json.dumps({"api": 1, "artwork_revision": REV, "counts": counts}, sort_keys=True).encode())
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,17 @@
+name: stevessr_generator_artwork
+description: "Bundled character artwork for the standalone StevesSR generator."
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: ^3.6.0
+  flutter: '>=3.27.0'
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  assets:
+    - images/avater/stevessr/
+    - images/avater/touhou/
+    - images/avater/llm/
+    - images/avater/blue_archive/
+    - images/avater/witch_judgment/

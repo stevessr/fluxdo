@@ -39,6 +39,7 @@ enum PluginFeature {
   timelineAlignment,
   contentEmphasis,
   lazyPageLayout,
+  resourcePlugins,
 }
 
 class PluginFeatures {

@@ -8,9 +8,23 @@ class MetaversePluginFileReader {
   static const channel = MethodChannel('com.fluxdo/plugin_files');
 
   static Stream<List<int>> read(Uri uri) async* {
-    if (uri.scheme == 'content' ||
+    final usePlatform =
+        uri.scheme == 'content' ||
         defaultTargetPlatform == TargetPlatform.iOS ||
-        defaultTargetPlatform == TargetPlatform.macOS) {
+        defaultTargetPlatform == TargetPlatform.macOS;
+    if (!usePlatform) {
+      yield* File.fromUri(uri).openRead();
+      return;
+    }
+
+    final String? path;
+    try {
+      path = await channel.invokeMethod<String>(
+        'copyFileToCache',
+        uri.toString(),
+      );
+    } on MissingPluginException {
+      // 兼容尚未支持文件暂存的 runner，旧接口仍限制在 2 MiB。
       final bytes = await channel.invokeMethod<Uint8List>(
         'readFile',
         uri.toString(),
@@ -19,6 +33,19 @@ class MetaversePluginFileReader {
       yield bytes;
       return;
     }
-    yield* File.fromUri(uri).openRead();
+    if (path == null || path.isEmpty) throw const FormatException('无法读取插件文件');
+
+    final file = File(path);
+    try {
+      await for (final chunk in file.openRead()) {
+        yield chunk;
+      }
+    } finally {
+      try {
+        await file.delete();
+      } on PathNotFoundException {
+        // 系统可能已清理缓存。
+      }
+    }
   }
 }

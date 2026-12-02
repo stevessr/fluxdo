@@ -149,6 +149,37 @@ void main() {
     expect(tester.widget<IconButton>(button).onPressed, isNull);
     expect(tester.takeException(), isNull);
   });
+  testWidgets('独立资源图片按包 ID 和路径读取，失败重试仍使用同一素材入口', (tester) async {
+    final reads = <(String, String)>[];
+    var available = false;
+    runtime.update(
+      metaverseWidgetLibraryName,
+      createMetaverseWidgetLibrary(
+        loadImage: (uri) async {
+          requests.add(uri);
+          return imageBytes;
+        },
+        loadPackAsset: (id, path) async {
+          reads.add((id, path));
+          return available ? imageBytes : null;
+        },
+      ),
+    );
+    const asset = ('com.example.artwork', 'characters/夏目.png');
+    await show(tester, 'Image(url:"asset:${asset.$1}/${asset.$2}",width:180,height:140)');
+    expect(reads, [asset]);
+    available = true;
+    await tester.runAsync(() => precacheImage(
+      ResizeImage(MemoryImage(imageBytes), width: 1024, height: 1024, policy: ResizeImagePolicy.fit),
+      tester.element(find.byType(RemoteWidget)),
+    ));
+    await tester.tap(find.byIcon(Symbols.broken_image_rounded));
+    await tester.pumpAndSettle();
+    expect(reads, [asset, asset]);
+    expect(requests, isEmpty);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image, isNotNull);
+  });
+
   testWidgets('点裂图重试走强制下载通道，普通展示仍可使用缓存', (tester) async {
     var reads = 0, retries = 0;
     runtime.update(metaverseWidgetLibraryName, createMetaverseWidgetLibrary(

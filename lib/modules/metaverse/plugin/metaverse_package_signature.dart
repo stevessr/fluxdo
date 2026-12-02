@@ -13,11 +13,6 @@ class MetaversePackageSignature {
   static MetaversePackageSignature? verify(Map<String, dynamic> bundle) {
     final raw = bundle['publisher'];
     if (raw == null) return null;
-    if (raw is! Map || raw['algorithm'] != 'RSA-SHA256') {
-      throw const FormatException('插件签名格式无效');
-    }
-    final key = _key(raw['key']);
-    final fingerprint = _fingerprint(raw['key'] as Map);
     final manifest = bundle['manifest'] as Map;
     final files = bundle['files'] as Map;
     final payload = utf8.encode(
@@ -25,6 +20,28 @@ class MetaversePackageSignature {
       '${sha256.convert(utf8.encode(files[manifest['ui']] as String))}\n'
       '${sha256.convert(utf8.encode(files[manifest['script']] as String))}\n',
     );
+    return _verifyPublisher(raw, payload);
+  }
+
+  /// 资源插件签名绑定清单和每个文件的路径及内容。
+  static MetaversePackageSignature? verifyResources(
+    Map<String, dynamic> manifest,
+    Map<String, String> digests,
+    Object? publisher,
+  ) {
+    if (publisher == null) return null;
+    final manifestDigest = sha256.convert(utf8.encode(_canonical(manifest)));
+    final assetDigest = sha256.convert(utf8.encode(_canonical(digests)));
+    final payload = utf8.encode('fluxdo-resources-v1\n$manifestDigest\n$assetDigest\n');
+    return _verifyPublisher(publisher, payload);
+  }
+
+  static MetaversePackageSignature _verifyPublisher(Object raw, List<int> payload) {
+    if (raw is! Map || raw['algorithm'] != 'RSA-SHA256') {
+      throw const FormatException('插件签名格式无效');
+    }
+    final key = _key(raw['key']);
+    final fingerprint = _fingerprint(raw['key'] as Map);
     _check(key, payload, raw['signature']);
     String? previous;
     if (raw.containsKey('rotation')) {

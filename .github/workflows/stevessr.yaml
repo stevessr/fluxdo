@@ -10,6 +10,8 @@ on:
       - 'packages/stevessr_generator/**'
       - 'packages/common_ui/**'
       - 'packages/app_icons/**'
+      - 'tool/pack_metaverse_plugin.dart'
+      - 'lib/modules/metaverse/plugin/metaverse_resource_archive.dart'
       - '.fvmrc'
       - 'pubspec.yaml'
       - 'pubspec.lock'
@@ -19,6 +21,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  STEVESSR_APK: stevessr-generator-android-arm64-v8a.apk
+  STEVESSR_RESOURCES: stevessr-resources.fluxplugin
 
 concurrency:
   group: stevessr-generator-nightly-${{ github.ref }}
@@ -47,24 +53,29 @@ jobs:
             exit 0
           fi
 
-          # A missing or different APK in either release must be repaired.
+          # 任一 Release 缺少附件或摘要不一致时补建。
           asset_digest() {
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" \
-              --jq '.assets[] | select(.name == "stevessr-generator-android-arm64-v8a.apk" and .state == "uploaded") | .digest // empty'
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" |
+              jq -r --arg name "$2" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // empty'
           }
-          standalone_digest="$(asset_digest stevessr-nightly || true)"
-          shared_digest="$(asset_digest nightly || true)"
-          if [[ ! "$standalone_digest" =~ ^sha256:[0-9a-f]{64}$ || "$standalone_digest" != "$shared_digest" ]]; then
-            echo "Generator APK missing, unverifiable or inconsistent between releases; rebuilding."
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          for asset in "$STEVESSR_APK" "$STEVESSR_RESOURCES"; do
+            standalone_digest="$(asset_digest stevessr-nightly "$asset" || true)"
+            shared_digest="$(asset_digest nightly "$asset" || true)"
+            if [[ ! "$standalone_digest" =~ ^sha256:[0-9a-f]{64}$ || "$standalone_digest" != "$shared_digest" ]]; then
+              echo "$asset missing, unverifiable or inconsistent between releases; rebuilding."
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
 
           previous_tag="stevessr-nightly"
           if ! previous_commit="$(git rev-parse --verify "refs/tags/${previous_tag}^{commit}" 2>/dev/null)"; then
-            echo "No previous nightly tag; building initial APK."
+            echo "No previous nightly tag; building initial release."
             echo "build=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$previous_commit" HEAD -- packages/stevessr_generator/ packages/common_ui/ packages/app_icons/ .fvmrc pubspec.yaml pubspec.lock .github/workflows/stevessr.yaml .github/actions/build-stevessr/; then
+          elif git diff --quiet "$previous_commit" HEAD -- \
+            packages/stevessr_generator/ packages/common_ui/ packages/app_icons/ \
+            tool/pack_metaverse_plugin.dart lib/modules/metaverse/plugin/metaverse_resource_archive.dart \
+            .fvmrc pubspec.yaml pubspec.lock .github/workflows/stevessr.yaml .github/actions/build-stevessr/; then
             echo "No package changes since ${previous_tag}; skipping build and upload."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
@@ -80,11 +91,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Build and validate release APK
         uses: ./.github/actions/build-stevessr
 
-      - name: Upload workflow artifact
+      - name: Build and validate resource plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart run tool/pack_metaverse_plugin.dart \
+            packages/stevessr_generator/resource_plugin "$STEVESSR_RESOURCES" \
+            packages/stevessr_generator/assets/images/avater
+          unzip -tq "$STEVESSR_RESOURCES"
+
+      - name: Upload generator APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: stevessr-generator-android-arm64-v8a
@@ -92,8 +115,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload resource plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stevessr-resources
+          path: ${{ env.STEVESSR_RESOURCES }}
+          if-no-files-found: error
+          retention-days: 30
+
   publish-nightly:
-    name: Publish generator APK to nightly
+    name: Publish generator APK and resource plugin to nightly
     needs: build-and-release
     if: github.ref == 'refs/heads/main'
     permissions:
@@ -111,6 +142,12 @@ jobs:
           name: stevessr-generator-android-arm64-v8a
           path: nightly
 
+      - name: Download resource plugin
+        uses: actions/download-artifact@v4
+        with:
+          name: stevessr-resources
+          path: nightly
+
       - name: Create or update nightly prerelease
         uses: softprops/action-gh-release@v2
         with:
@@ -121,15 +158,17 @@ jobs:
           make_latest: false
           overwrite_files: true
           fail_on_unmatched_files: true
-          files: nightly/stevessr-generator-android-arm64-v8a.apk
+          files: |
+            nightly/${{ env.STEVESSR_APK }}
+            nightly/${{ env.STEVESSR_RESOURCES }}
           body: |
-            Automated nightly build of the FluxDO external StevesSR Generator plugin APK.
+            Automated nightly build of the FluxDO StevesSR Generator APK and resource plugin.
 
             Source commit: ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload generator APK to shared nightly
+      - name: Upload both artifacts to shared nightly
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -139,26 +178,27 @@ jobs:
             gh release create nightly --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "Fluxdo Nightly" \
               --prerelease --latest=false \
-              --notes "Automated nightly Android APKs for FluxDO and standalone components."
+              --notes "Automated nightly Android APKs and resource plugins for FluxDO."
           fi
-          gh release upload nightly nightly/stevessr-generator-android-arm64-v8a.apk \
+          gh release upload nightly "nightly/$STEVESSR_APK" "nightly/$STEVESSR_RESOURCES" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
-      - name: Verify both published APKs and advance nightly tag
+      - name: Verify both releases and advance nightly tag
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          apk=nightly/stevessr-generator-android-arm64-v8a.apk
-          expected="sha256:$(sha256sum "$apk" | cut -d ' ' -f 1)"
-          for tag in stevessr-nightly nightly; do
-            actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
-              --jq '.assets[] | select(.name == "stevessr-generator-android-arm64-v8a.apk" and .state == "uploaded") | .digest // empty')"
-            if [[ "$actual" != "$expected" ]]; then
-              echo "APK digest mismatch for $tag"
-              exit 1
-            fi
+          for asset in "$STEVESSR_APK" "$STEVESSR_RESOURCES"; do
+            expected="sha256:$(sha256sum "nightly/$asset" | cut -d ' ' -f 1)"
+            for tag in stevessr-nightly nightly; do
+              actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
+                jq -r --arg name "$asset" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // empty')"
+              if [[ "$actual" != "$expected" ]]; then
+                echo "Digest mismatch for $asset in $tag"
+                exit 1
+              fi
+            done
           done
           git tag -f stevessr-nightly "$GITHUB_SHA"
           git push --force origin refs/tags/stevessr-nightly

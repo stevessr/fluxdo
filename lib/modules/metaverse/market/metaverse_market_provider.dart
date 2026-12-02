@@ -8,6 +8,7 @@ import 'package:fluxdo_plugin_runtime/fluxdo_plugin_runtime.dart';
 
 import '../../../providers/theme_provider.dart';
 import '../plugin/metaverse_plugin_installer.dart';
+import '../plugin/metaverse_resource_archive.dart';
 import '../plugin/providers/metaverse_plugin_providers.dart';
 import 'metaverse_market_catalog.dart';
 
@@ -235,7 +236,9 @@ class MetaverseMarketController extends Notifier<MetaverseMarketState> {
     final network = ref.read(metaversePluginNetworkProvider);
     final response = await network.downloadResource(
       Uri.parse(entry.packageUrl),
-      maxBytes: MetaversePluginInstaller.maxBundleBytes,
+      maxBytes: entry.isResourcePack
+          ? MetaverseResourceArchive.maxBytes
+          : MetaversePluginInstaller.maxBundleBytes,
     );
     if (response.status != 200) {
       throw MetaversePluginInstallException('下载失败（HTTP ${response.status}）');

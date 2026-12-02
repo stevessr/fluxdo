@@ -21,9 +21,3 @@ dev_dependencies:
   crypto: ^3.0.8
 flutter:
   uses-material-design: true
-  assets:
-    - assets/images/avater/stevessr/
-    - assets/images/avater/touhou/
-    - assets/images/avater/llm/
-    - assets/images/avater/blue_archive/
-    - assets/images/avater/witch_judgment/

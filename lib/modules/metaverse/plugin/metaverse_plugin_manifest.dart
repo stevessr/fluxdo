@@ -123,6 +123,11 @@ class MetaversePluginManifest {
   });
 
   static const schemaVersion = 12;
+  static const resourcePackType = 'resources';
+
+  bool get isResourcePack => raw['type'] == resourcePackType;
+  Set<String> get resourcePacks =>
+      Set.unmodifiable((raw['resourcePacks'] as List? ?? const []).cast<String>());
   List<MetaverseTaskSpec> get tasks => MetaverseTaskSpec.parse(raw['tasks']);
   bool get explicitStorage => raw.containsKey('storage');
   Set<String> get storageScopes => explicitStorage
@@ -204,6 +209,7 @@ class MetaversePluginManifest {
   /// 用户同意的运行权限；版本号、文案及 JS 资源不是授权。链接按匹配顺序比较。
   List<Object?> get _approval => [
     networkHosts.toSet(),
+    resourcePacks,
     identity,
     publicImages,
     webLogin,
@@ -235,6 +241,9 @@ class MetaversePluginManifest {
   List<String> get linkHosts => {for (final link in links) link.host}.toList();
 
   static final _id = RegExp(r'^[a-z0-9]+([._-][a-z0-9]+)+$');
+  static bool isValidId(String id) =>
+      id.length >= 3 && id.length <= 64 && _id.stringMatch(id) == id;
+
   static final _identifier = RegExp(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$');
   static final _headerName = RegExp(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$");
 
@@ -265,6 +274,9 @@ class MetaversePluginManifest {
       throw const MetaverseManifestException('schema', '宿主能力声明需要 schema 10');
     }
     final missing = PluginFeatures.missing(requiredFeatures);
+    if (json['type'] == resourcePackType) {
+      return _parseResourcePack(json, schema, requiredFeatures);
+    }
     try { MetaversePreference.parse(json['preferences']); }
     on FormatException catch (error) { throw MetaverseManifestException('preferences', error.message); }
     if (json.containsKey('preferences') && !requiredFeatures.contains('pluginPreferences')) {
@@ -281,7 +293,7 @@ class MetaversePluginManifest {
     try { MetaverseTaskSpec.parse(json['tasks']); }
     on FormatException catch (error) { throw MetaverseManifestException('tasks', error.message); }
     final id = _string(json, 'id', max: 64);
-    if (id.length < 3 || !_id.hasMatch(id)) {
+    if (!isValidId(id)) {
       throw const MetaverseManifestException(
         'id',
         '须为小写反向域名形式，如 com.example.points',
@@ -307,6 +319,18 @@ class MetaversePluginManifest {
         allowLegacyMetadata &&
         json['auth'] is Map &&
         (json['auth'] as Map)['type'] == 'readSession';
+    if (json.containsKey('resourcePacks')) {
+      final packs = json['resourcePacks'];
+      if (schema < 12 || apiVersion != 2 ||
+          !requiredFeatures.contains(PluginFeature.resourcePlugins.name) ||
+          packs is! List || packs.isEmpty || packs.length > 16 ||
+          packs.toSet().length != packs.length ||
+          packs.any((pack) => pack is! String || pack == id || !isValidId(pack))) {
+        throw const MetaverseManifestException(
+          'resourcePacks', '需要 schema 12、API 2、resourcePlugins 及独立资源插件 ID',
+        );
+      }
+    }
     final permissions = _map(json, 'permissions');
     if (schema < 2 &&
         (json['webLogin'] != null || permissions['publicImages'] == true)) {
@@ -545,6 +569,64 @@ class MetaversePluginManifest {
       cardWidget: cardWidget,
       pages: List.unmodifiable(pages),
       links: List.unmodifiable(links),
+      raw: json,
+    );
+  }
+
+  /// 设计依据: docs/plugins/components.md §独立资源插件。
+  static MetaversePluginManifest _parseResourcePack(
+    Map<String, dynamic> json,
+    int schema,
+    List<String> requiredFeatures,
+  ) {
+    if (schema != 12 || json['apiVersion'] != 2 ||
+        requiredFeatures.length != 1 ||
+        requiredFeatures.single != PluginFeature.resourcePlugins.name) {
+      throw const MetaverseManifestException(
+        'type', '独立资源插件需要 schema 12、API 2 和 resourcePlugins',
+      );
+    }
+    const metadataFields = {
+      'id', 'name', 'version', 'author', 'description', 'homepage', 'icon',
+      'schema', 'apiVersion', 'type', 'requiredFeatures', 'locales',
+    };
+    for (final field in json.keys) {
+      if (!metadataFields.contains(field)) {
+        throw MetaverseManifestException(field, '资源插件清单仅接受发布元数据');
+      }
+    }
+    final id = _string(json, 'id', max: 64);
+    if (!isValidId(id)) {
+      throw const MetaverseManifestException('id', '须为小写反向域名形式');
+    }
+    final version = _string(json, 'version', max: 32);
+    try {
+      PluginVersion.parse(version);
+      MetaverseManifestLocalization.validate(json);
+    } on FormatException catch (error) {
+      throw MetaverseManifestException('manifest', error.message);
+    }
+    return MetaversePluginManifest._(
+      id: id,
+      name: _string(json, 'name', max: 40),
+      version: version,
+      author: _string(json, 'author', max: 40),
+      description: _optionalString(json, 'description', max: 200) ?? '',
+      homepage: _httpsUrl(json, 'homepage'),
+      icon: _optionalString(json, 'icon', max: 40),
+      uiPath: '',
+      scriptPath: '',
+      networkHosts: const [],
+      publicImages: false,
+      reservedHosts: const [],
+      identity: false,
+      auth: const MetaversePluginAuthSpec(),
+      runtimeSupported: true,
+      capabilities: const MetaversePluginCapabilities(),
+      webLogin: null,
+      cardWidget: null,
+      pages: const [],
+      links: const [],
       raw: json,
     );
   }

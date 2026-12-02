@@ -15,20 +15,14 @@ class StevessrCanvas extends StatelessWidget {
     required this.params,
     required this.logicalWidth,
     this.repaintBoundaryKey,
+    this.characterAssets,
   });
 
   final StevessrRenderParams params;
   final double logicalWidth;
   final GlobalKey? repaintBoundaryKey;
 
-  static const _assetRoot = 'packages/stevessr_generator/assets/images/avater/';
-
-  /// 角色立绘资产路径：original 渲染表情素材（表情由 expression 决定），
-  /// 其余角色渲染对应目录下的固定立绘。
-  String get _expressionAsset {
-    final character = params.character;
-    return '$_assetRoot${character.assetPath(emotion: params.expression)}';
-  }
+  final StevessrCharacterAssets? characterAssets;
 
   @override
   Widget build(BuildContext context) {
@@ -81,32 +75,20 @@ class StevessrCanvas extends StatelessWidget {
   }
 
   Widget _buildCharacter(StevessrRenderParams p) {
-    // 统一走 StevessrCharacterAssets.load：注入解析器（Android 资源包）时
-    // 非 delta 主图同样从资源包读取；无解析器时回退包内资产。
+    final assets = characterAssets ?? StevessrCharacterAssets.bundled;
+    final future = assets.loadCharacter(p.character, p.expression);
     return FutureBuilder<Uint8List>(
-      key: ValueKey('${p.character.name}/${p.expression.key}'),
-      future: StevessrCharacterAssets.load(p.character, p.expression),
+      key: ObjectKey(future),
+      future: future,
       builder: (context, snapshot) {
         final bytes = snapshot.data;
-        if (bytes == null) {
-          // 加载中或失败：无 delta 的主图仍可直接用 asset 过渡显示。
-          if (snapshot.hasError ||
-              !StevessrCharacterAssets.usesDelta(p.character, p.expression)) {
-            return Image.asset(
-              _expressionAsset,
-              fit: BoxFit.fill,
-              filterQuality: FilterQuality.high,
-              gaplessPlayback: true,
-              errorBuilder: (context, error, stackTrace) => const SizedBox(),
-            );
-          }
-          return const SizedBox();
-        }
+        if (bytes == null) return const SizedBox();
         return Image.memory(
           bytes,
           fit: BoxFit.fill,
           filterQuality: FilterQuality.high,
           gaplessPlayback: true,
+          errorBuilder: (context, error, stackTrace) => const SizedBox(),
         );
       },
     );

@@ -14,6 +14,7 @@ import '../../../services/storage/secret_store.dart';
 import '../../../services/plugin_image_cache.dart';
 import 'metaverse_plugin_assets.dart';
 import 'metaverse_plugin_manifest.dart';
+import 'metaverse_resource_archive.dart';
 import 'metaverse_plugin_permission.dart';
 import 'metaverse_credential.dart';
 import 'migrations/metaverse_legacy_storage.dart';
@@ -220,7 +221,9 @@ class MetaversePluginStore {
   ];
 
   List<({String id, bool visible, int order})> _cardPositions([List<InstalledMetaversePlugin>? plugins]) {
-    final ids = (plugins ?? loadIndex()).map((p) => p.id).toSet();
+    final ids = (plugins ?? loadIndex())
+        .where((plugin) => !plugin.manifest.isResourcePack)
+        .map((plugin) => plugin.id).toSet();
     final result = <({String id, bool visible, int order})>[];
     try {
       final raw = jsonDecode(_preferences.getString(cardsKey) ?? '[]');
@@ -247,7 +250,9 @@ class MetaversePluginStore {
 
   Future<void> saveCardLayout(List<({String id, bool visible})> layout) async {
     if (isolated) return;
-    final ids = loadIndex().map((plugin) => plugin.id).toSet();
+    final ids = loadIndex()
+        .where((plugin) => !plugin.manifest.isResourcePack)
+        .map((plugin) => plugin.id).toSet();
     if (!await _preferences.setString(cardsKey, jsonEncode([
       for (final item in layout) if (ids.remove(item.id)) {'id': item.id, 'visible': item.visible},
       for (final id in ids) {'id': id, 'visible': true},
@@ -271,7 +276,7 @@ class MetaversePluginStore {
 
   Future<Directory> _directory(String id) async {
     // id 已由清单校验限制为 [a-z0-9._-]，这里再防一道目录穿越。
-    if (id.length > 64 || !RegExp(r'^[a-z0-9]+([._-][a-z0-9]+)+$').hasMatch(id)) {
+    if (!MetaversePluginManifest.isValidId(id)) {
       throw ArgumentError.value(id, 'id');
     }
     return Directory(p.join((await _rootDirectory()).path, id));
@@ -303,6 +308,45 @@ class MetaversePluginStore {
     _stagedCode[id] = revision;
   });
 
+  Future<void> writeResourceArchive(String id, MetaverseResourceArchive archive) =>
+      _operations.run(id, () async {
+        final file = await _resourceArchiveFile(id, archive.revision);
+        await file.parent.create(recursive: true);
+        final temporary = File('${file.path}.tmp');
+        try {
+          await temporary.writeAsBytes(archive.bytes, flush: true);
+          await temporary.rename(file.path);
+        } finally {
+          if (await temporary.exists()) await temporary.delete();
+        }
+      });
+
+  Future<File> _resourceArchiveFile(String id, String revision) async {
+    if (!_isRevision(revision)) throw const FormatException('资源插件版本无效');
+    return File(p.join((await _directory(id)).path, 'resources-$revision.fluxplugin'));
+  }
+
+  /// 只读取已启用资源插件的逻辑路径。正在读取时发生替换则丢弃结果。
+  Future<Uint8List?> readResourceAsset(String id, String path, {String? revision}) async {
+    InstalledMetaversePlugin? active() => loadIndex().where((plugin) =>
+        plugin.id == id && plugin.manifest.isResourcePack && plugin.enabled &&
+        plugin.suspendedReason == null).firstOrNull;
+    final plugin = active();
+    final current = plugin?.codeRevision;
+    if (plugin == null || current == null || (revision != null && revision != current) ||
+        !MetaverseResourceArchive.isAssetPath(path)) {
+      return null;
+    }
+    final file = await _resourceArchiveFile(id, current);
+    final bytes = await MetaverseResourceArchive.readAsset(file.path, path);
+    final latest = active();
+    return latest?.codeRevision == current && latest?.installationId == plugin.installationId
+        ? bytes : null;
+  }
+
+  static final _revisionPattern = RegExp(r'^[a-f0-9]{64}$');
+  static bool _isRevision(String revision) => _revisionPattern.stringMatch(revision) == revision;
+
   Future<MetaversePluginCode> readCode(String id) async =>
       (await readCodeBundle(id)).code;
 
@@ -329,7 +373,7 @@ class MetaversePluginStore {
   }
 
   Future<MetaversePluginCodeBundle> readCodeBundleRevision(String id, String revision) async {
-    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(revision)) {
+    if (!_isRevision(revision)) {
       throw const FormatException('插件代码版本无效');
     }
     final dir = await _directory(id);

@@ -1,10 +1,10 @@
 # stevessr_generator
 
-Standalone Flutter package containing the StevesSR image generator UI, render model, interactive preview, canvas painter, text layout, character asset/delta decoding, and PNG/WebP/AVIF/JPEG/SVG export. Assets are registered by this package at `assets/images/avater/`; the package does not import FluxDO, its services, or its localization layer.
+Standalone Flutter package containing the StevesSR image generator UI, render model, interactive preview, canvas painter, text layout, character asset/delta decoding, and PNG/WebP/AVIF/JPEG/SVG export. The standalone example bundles character assets through the `stevessr_generator_artwork` path package. The generator code runs independently of FluxDO services and localization.
 
 ## 应用内置服务（推荐入口）
 
-生成器同时以 Fluxdo 官方内置服务的形式随应用分发：在「元宇宙 → 内置服务」开启 StevesSR 表情包后，编辑器的表情/表情包面板会出现「插件」分页，直接在应用进程内生成并插入图片。此入口覆盖全部平台，无需安装任何 APK，是首选使用方式。
+在 FluxDO 中安装 StevesSR 资源包，并在「元宇宙 → 内置服务」启用 StevesSR 表情包，即可从编辑器的表情/表情包面板生成并插入图片。内置服务通过页面的 `assetLoader` 读取已安装资源包。
 
 ## Android 插件安装与入口
 
@@ -19,6 +19,8 @@ Android ARM64 APK 是供 Fluxdo 安装的外部插件包，并非桌面独立应
 Android 插件入口契约：导出的 Activity 注册 `com.github.lingyan000.fluxdo.action.PLUGIN` + `android.intent.category.DEFAULT`，并在 Activity 的 meta-data 中声明 `com.github.lingyan000.fluxdo.plugin.API_VERSION=1`。请勿在插件 APK 中声明 `MAIN + LAUNCHER`。
 
 ## Run the example independently
+
+The example already depends on `stevessr_generator_artwork` at `../assets`, so the page loads character artwork from Flutter’s root bundle by default.
 
 ```sh
 cd packages/stevessr_generator/example
@@ -44,13 +46,16 @@ Add the path dependency `stevessr_generator: { path: ../stevessr_generator }` (o
 
 ```dart
 StevessrGeneratorPage(
+  assetLoader: loadArtworkFromResourcePack,
   onInsert: (image) => editor.insertImage(image.bytes, mimeType: image.mimeType),
   onSave: (image) => hostSave(image.bytes, 'stevessr.${image.extension}'),
   onShare: (image) => hostShare(image.bytes, image.mimeType),
 )
 ```
 
-Callbacks are optional: insert is hidden when `onInsert` is null; save and share use package defaults when omitted. Generator UI strings have a package-local facade and copied StevesSR ARB source files, with no host localization dependency. To customize UI strings fully, use an app wrapper or extend the package-local localization implementation.
+The `assetLoader` callback has type `Future<Uint8List> Function(String)`. It receives paths relative to `assets/images/avater/`, such as `witch_judgment/夏目安安.webp` and `llm/manifest.json`. Supply the requested file bytes, or report a missing or unreadable file by completing the future with an error. Preview and export share the same reader for base artwork, expression manifests and patches. To bundle the artwork in a standalone app, add the `stevessr_generator_artwork` path dependency pointing to `stevessr_generator/assets` and omit `assetLoader`.
+
+Omitting `onInsert` hides the insert button. Save and share use the package defaults when their callbacks are omitted. Generator UI strings have a package-local facade and copied StevesSR ARB source files, with no host localization dependency. To customize UI strings fully, use an app wrapper or extend the package-local localization implementation.
 
 ## Maintain avatar assets
 

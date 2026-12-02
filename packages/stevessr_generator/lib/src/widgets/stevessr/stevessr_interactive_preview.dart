@@ -4,6 +4,7 @@ import 'package:common_ui/common_ui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/stevessr_render_params.dart';
+import '../../services/stevessr_character_assets.dart';
 import 'stevessr_canvas.dart';
 
 /// What a pointer gesture should edit. Canvas gestures are viewport-only and
@@ -22,6 +23,7 @@ class StevessrInteractivePreview extends StatefulWidget {
     required this.repaintBoundaryKey,
     required this.onCharacterRectChanged,
     required this.onBubbleRectChanged,
+    this.characterAssets,
   });
 
   final StevessrRenderParams params;
@@ -29,6 +31,7 @@ class StevessrInteractivePreview extends StatefulWidget {
   final GlobalKey repaintBoundaryKey;
   final ValueChanged<StevessrRect> onCharacterRectChanged;
   final ValueChanged<StevessrRect> onBubbleRectChanged;
+  final StevessrCharacterAssets? characterAssets;
 
   @override
   State<StevessrInteractivePreview> createState() =>
@@ -299,6 +302,7 @@ class _StevessrInteractivePreviewState
                               'canvas-${p.character.type.directory}-${p.character.name}-${p.expression.key}',
                             ),
                             repaintBoundaryKey: widget.repaintBoundaryKey,
+                            characterAssets: widget.characterAssets,
                             params: p,
                             logicalWidth: width,
                           ),

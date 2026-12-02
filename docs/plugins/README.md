@@ -132,7 +132,7 @@ schema 10 起支持 `requiredFeatures`，市场索引必须与包内集合一致
 
 | 资源 | 限制 |
 | --- | --- |
-| 清单 / UI / JS / 整包 | 32 KiB / 256 KiB / 512 KiB / 2 MiB |
+| 脚本清单 / UI / JS / 整包 | 32 KiB / 256 KiB / 512 KiB / 2 MiB |
 | 每实例同步执行及其 Promise 微任务 | 5 秒原生截止时间 |
 | JS 堆 / 栈 | 64 MiB / 512 KiB |
 | 页面 | 默认最多 16 个，声明 `extendedPages` 后最多 32 个 |
@@ -157,14 +157,16 @@ schema 10 起支持 `requiredFeatures`，市场索引必须与包内集合一致
 dart run tool/pack_metaverse_plugin.dart path/to/my-plugin build/my-plugin.fluxplugin
 ```
 
-也可将三个文件部署到同一 HTTPS 目录，从应用导入 `plugin.json` 地址。`.fluxplugin` 是包含 `manifest` 和 `files` 的 UTF-8 JSON；客户端检查资源路径、大小、清单及 RFW 引用。可另带 `assets` 映射携带图片素材，在界面里以 `asset:<名称>` 引用（见[原生组件 › 自带素材](components.md#自带素材)）。新 TypeScript 项目优先使用独立 CLI。
+也可将三个文件部署到同一 HTTPS 目录，从应用导入 `plugin.json` 地址。`.fluxplugin` 是包含 `manifest` 和 `files` 的 UTF-8 JSON；客户端检查资源路径、大小、清单及 RFW 引用。可另带 `assets` 映射携带图片素材，在界面里以 `asset:<名称>` 引用（见[图片素材](components.md#图片素材)）。新 TypeScript 项目优先使用独立 CLI。
+
+大型或共享素材可以随独立 `.fluxplugin` 资源包分发。编写清单、打包和引用素材的方式见[独立资源插件](components.md#独立资源插件)。
 
 ### 文件安装
 
-在「元宇宙 → 添加第三方服务 → 从文件安装」选择包，或从系统文件管理器打开 `.fluxplugin` 并选择 FluxDO。应用就绪后逐个显示权限审阅，取消后可再次打开，不会自动启用。
+在「元宇宙 → 添加第三方服务 → 从文件安装」选择包，或从系统文件管理器打开 `.fluxplugin` 并选择 FluxDO。应用就绪后逐个显示安装审阅。脚本安装后需手动启用，资源包安装后即可使用。
 
 Android 文件管理器须提供读取授权和真实显示名称；Apple 平台导入结束后释放文件访问授权。Windows 便携版首次启动登记“打开方式”，Linux 安装包提供 MIME 描述和 desktop 入口。文件关联还取决于系统及文件管理器；无法直接打开时可使用应用内文件安装入口。
 
 ## 与内置服务的关系
 
-StevesSR 表情包生成器需要本地画布绘制、图片导出和把结果插回编辑器，超出脚本插件的界面与资源边界，因此随应用以官方内置服务提供，不进入插件市场，也不作为 `.fluxplugin` 分发；开启与关闭在「元宇宙 → 内置服务」。文件安装、定时更新、发布者签名审阅与这里的脚本插件契约只适用于通过市场分发的插件。
+StevesSR 的画布、图片导出和插入编辑器由「元宇宙 → 内置服务」提供。角色素材随 `stevessr-resources.fluxplugin` 独立安装，服务与编辑器入口读取该包。
