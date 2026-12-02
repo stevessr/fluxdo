@@ -33,7 +33,9 @@ final metaverseMarketProvider =
     );
 
 class MetaverseMarketController extends Notifier<MetaverseMarketState> {
-  static const _sourcesKey = 'metaverse_market_sources_v1';
+  // v2 起默认同时收录官方目录与本 fork 目录；v1 保留用于迁移。
+  static const _sourcesKey = 'metaverse_market_sources_v2';
+  static const _legacySourcesKey = 'metaverse_market_sources_v1';
   static const _cachePrefix = 'metaverse_market_cache_v1_';
   Future<void>? _refreshing;
   final _sourceOperations = PluginOperationQueue();
@@ -48,29 +50,47 @@ class MetaverseMarketController extends Notifier<MetaverseMarketState> {
   MetaverseMarketState build() {
     _disposed = false;
     ref.onDispose(() => _disposed = true);
-    final sources = <MetaverseMarketSource>[];
-    final stored = _preferences.getString(_sourcesKey);
-    if (stored == null) {
-      sources.add(
-        const MetaverseMarketSource(MetaverseMarketSource.defaultUrl),
-      );
-    } else {
-      try {
-        for (final item in jsonDecode(stored) as List) {
-          final source = MetaverseMarketSource.fromInput(item['url'] as String);
-          sources.add(
-            MetaverseMarketSource(source.url, enabled: item['enabled'] == true),
-          );
-        }
-      } on Object {
-        sources.clear();
-        sources.add(
-          const MetaverseMarketSource(MetaverseMarketSource.defaultUrl),
-        );
-      }
+    var sources = _parseSources(_preferences.getString(_sourcesKey));
+    if (sources == null) {
+      final legacy = _parseSources(_preferences.getString(_legacySourcesKey));
+      // 仅当用户没有改动过旧的单一默认目录时才补上本 fork 目录。
+      final untouched = legacy != null &&
+          legacy.length == 1 &&
+          legacy.single.url == MetaverseMarketSource.defaultUrl &&
+          legacy.single.enabled;
+      sources = legacy == null || untouched ? _defaultSources() : legacy;
+      _saveMigratedSources(sources);
     }
     final initial = _cachedState(sources);
     return initial;
+  }
+
+  static List<MetaverseMarketSource> _defaultSources() => [
+    for (final url in MetaverseMarketSource.defaultUrls)
+      MetaverseMarketSource(url),
+  ];
+
+  static List<MetaverseMarketSource>? _parseSources(String? stored) {
+    if (stored == null) return null;
+    try {
+      return [
+        for (final item in jsonDecode(stored) as List)
+          MetaverseMarketSource(
+            MetaverseMarketSource.fromInput(item['url'] as String).url,
+            enabled: item['enabled'] == true,
+          ),
+      ];
+    } on Object {
+      return null;
+    }
+  }
+
+  void _saveMigratedSources(List<MetaverseMarketSource> sources) {
+    final saved = _preferences.setString(
+      _sourcesKey,
+      jsonEncode([for (final source in sources) source.toJson()]),
+    );
+    saved.whenComplete(() => _preferences.remove(_legacySourcesKey));
   }
 
   Map<String, dynamic>? _cache(MetaverseMarketSource source) {

@@ -30,9 +30,11 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
   /// 按账号隔离的服务开关键。
   static const enabledKey = 'stevessr_generator_enabled';
   static const resourcePluginId = 'com.github.stevessr.stickers.resources';
+  /// 资源包与生成器源码在插件目录仓按版本发布。
+  static const resourceReleaseTag = 'stevessr-generator-v0.1.0';
   static const _resourceUrl =
-      'https://github.com/stevessr/fluxdo/releases/download/stevessr-nightly/'
-      'stevessr-resources.fluxplugin';
+      'https://github.com/stevessr/fluxdo-plugins/releases/download/'
+      '$resourceReleaseTag/stevessr-resources.fluxplugin';
   static bool _preparingResources = false;
 
   @override

@@ -80,6 +80,6 @@ StevesSR 表情包生成器同时以官方内置服务的形式提供：与 LDC/
 
 未开启内置服务时，Android 上已安装的外部插件 APK 仍按原外部插件契约在同一分页中发现与启动；内置服务可用时只展示内置入口，避免同一面板出现两份生成器。外部 APK 通道仅 Android 提供，内置服务覆盖全部平台。
 
-角色图和表情差分随独立的 `stevessr-resources.fluxplugin` 分发。所有平台的生成器入口会引导下载安装，也可从「元宇宙 → 添加第三方服务 → 从文件安装」导入。安装后预览、导出及插入均可离线完成。单独发布的 Android 生成器 APK 自带运行所需素材。资源格式见[独立资源插件](plugins/components.md#独立资源插件)，产物见 [StevesSR Nightly](https://github.com/stevessr/fluxdo/releases/tag/stevessr-nightly)。
+角色图和表情差分随独立的 `stevessr-resources.fluxplugin` 分发。所有平台的生成器入口会引导下载安装，也可从「元宇宙 → 添加第三方服务 → 从文件安装」导入。安装后预览、导出及插入均可离线完成。单独发布的 Android 生成器 APK 自带运行所需素材。资源格式见[独立资源插件](plugins/components.md#独立资源插件)，产物见 [StevesSR 生成器 Release](https://github.com/stevessr/fluxdo-plugins/releases/tag/stevessr-generator-v0.1.0)。
 
-实现位于 `lib/modules/metaverse/builtin/stevessr_generator_service.dart`；生成器本体是独立包 `packages/stevessr_generator`，不 import 应用层。
+实现位于 `lib/modules/metaverse/builtin/stevessr_generator_service.dart`；生成器本体是独立包，源码与素材在[插件目录仓](https://github.com/stevessr/fluxdo-plugins/tree/main/packages/stevessr_generator)维护，主仓按发布标签引用，不 import 应用层。

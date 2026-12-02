@@ -37,8 +37,16 @@ class MetaverseMarketPermissions {
 
 class MetaverseMarketSource {
   const MetaverseMarketSource(this.url, {this.enabled = true});
+  /// 上游官方目录。
   static const defaultUrl =
       'https://raw.githubusercontent.com/Lingyan000/fluxdo-plugins/main/index.json';
+
+  /// 本 fork 的目录，与官方目录并存，便于分发独立资源包。
+  static const forkUrl =
+      'https://raw.githubusercontent.com/stevessr/fluxdo-plugins/main/index.json';
+
+  /// 首次使用时同时收录的目录；用户可停用或移除其中任意一个。
+  static const defaultUrls = <String>[defaultUrl, forkUrl];
   final String url;
   final bool enabled;
   String get id => url;

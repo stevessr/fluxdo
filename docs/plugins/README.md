@@ -124,7 +124,7 @@ sequenceDiagram
 
 公开分类可放共享区，订单草稿和订阅应放账号区。普通 `storage` 不保存登录凭据；显式分区及旧清单兼容规则见[普通存储作用域](api.md#普通存储作用域)。
 
-默认目录为 [fluxdo-plugins](https://github.com/Lingyan000/fluxdo-plugins)。支持多个源、搜索分类、更新筛选、缓存和 ETag。市场摘要、作者签名和包内权限在下载后再次核对；作者签名不代表平台认证。跨来源安装单独确认数据影响。具体发布步骤见[发布与排错](publishing-and-troubleshooting.md)。
+默认同时收录官方目录 [Lingyan000/fluxdo-plugins](https://github.com/Lingyan000/fluxdo-plugins) 与本 fork 目录 [stevessr/fluxdo-plugins](https://github.com/stevessr/fluxdo-plugins)；两个目录都可单独停用或移除，也可再加入其他源。支持搜索分类、更新筛选、缓存和 ETag。市场摘要、作者签名和包内权限在下载后再次核对；作者签名不代表平台认证。跨来源安装单独确认数据影响。具体发布步骤见[发布与排错](publishing-and-troubleshooting.md)。
 
 ## 必需能力与资源边界
 

@@ -281,7 +281,8 @@ widget Market = GridPage(layout: "equalHeight", minTileWidth: 150.0,
 资源包只接受发布元数据及静态文件。ZIP 条目使用 `Stored`，保留素材的相对路径及文件扩展名。支持 UTF-8 文件名及子目录，最多 512 个文件，单个素材最多 8 MiB，整包最多 96 MiB。宿主保留已校验的归档，按相对路径读取单个条目。
 
 ```sh
-dart run tool/pack_metaverse_plugin.dart path/to/artwork build/artwork.fluxplugin
+# 资源包在插件目录仓的生成器包内打包，产出确定性的存储 ZIP。
+cd packages/stevessr_generator && dart run tool/pack_resources.dart
 ```
 
 脚本插件在自己的清单中声明 `requiredFeatures: ["resourcePlugins"]` 和 `resourcePacks: ["com.example.artwork"]`，再通过 `Image(url: "asset:com.example.artwork/characters/示例.webp")` 或 `Avatar` 引用图片。路径从资源包的 `assets/` 起算并区分大小写。资源图使用本地读取，缺失素材或资源包停用、卸载后重新加载时显示占位。开发预览也可读取本机已启用的资源插件。脚本获得的是界面引用，原生服务可以按资源插件 ID 读取文件字节。Markdown 图片继续使用其网络图片入口。

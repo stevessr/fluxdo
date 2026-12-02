@@ -47,7 +47,7 @@
 
 ## 提交到市场
 
-默认目录为 [Lingyan000/fluxdo-plugins](https://github.com/Lingyan000/fluxdo-plugins)。按该仓 README 放置条目，更新索引并校验公开发布包：
+默认同时收录 [Lingyan000/fluxdo-plugins](https://github.com/Lingyan000/fluxdo-plugins) 与 [stevessr/fluxdo-plugins](https://github.com/stevessr/fluxdo-plugins) 两个目录。按目标仓 README 放置条目，更新索引并校验公开发布包：
 
 ```sh
 node tools/catalog.mjs

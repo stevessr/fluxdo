@@ -113,8 +113,12 @@ dependencies:
     path: packages/ai_model_manager
   common_ui:
     path: packages/common_ui
+  # 生成器源码与素材在插件目录仓维护，按发布标签固定版本。
   stevessr_generator:
-    path: packages/stevessr_generator
+    git:
+      url: https://github.com/stevessr/fluxdo-plugins.git
+      path: packages/stevessr_generator
+      ref: stevessr-generator-v0.1.0
   m3e_ui:
     path: packages/m3e_ui
   paper_shaders:

@@ -2426,8 +2426,10 @@ packages:
     dependency: "direct main"
     description:
       path: "packages/stevessr_generator"
-      relative: true
-    source: path
+      ref: "stevessr-generator-v0.1.0"
+      resolved-ref: "2cbe0502b355ad9118cf0d9abda4b0d77be4071f"
+      url: "https://github.com/stevessr/fluxdo-plugins.git"
+    source: git
     version: "0.1.0"
   stream_channel:
     dependency: transitive

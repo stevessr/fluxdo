@@ -46,7 +46,7 @@ brew install --cask Lingyan000/tap/fluxdo
 - **投票功能**：参与社区投票
 
 ### 独立组件
-- **StevesSR 生成器**：已拆分为独立 Flutter package 与 Android/Web 示例应用，不再随 FluxDO 主程序打包。组件说明及独立构建命令见 [packages/stevessr_generator/README.md](packages/stevessr_generator/README.md)；nightly 在组件源码或构建工作流变更时构建 Android ARM64 APK，同时发布到主 `nightly` 和[组件独立 Release](https://github.com/lingyan000/fluxdo/releases/tag/stevessr-nightly)；主 nightly 缺少插件 APK 时会自动补建。
+- **StevesSR 生成器**：已拆分为独立 Flutter package 与 Android/Web 示例应用，不再随 FluxDO 主程序打包。源码、素材与构建工作流在[插件目录仓](https://github.com/stevessr/fluxdo-plugins/tree/main/packages/stevessr_generator)维护，主仓按发布标签引用；生成器 APK 与资源包随[组件 Release](https://github.com/stevessr/fluxdo-plugins/releases/tag/stevessr-generator-v0.1.0)发布。
 
 ### 技术特性
 - **安全连接**：集成 Rust 实现的 DOH (DNS over HTTPS) 代理
