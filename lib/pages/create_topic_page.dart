@@ -12,7 +12,6 @@ import '../utils/platform_utils.dart';
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/draft_store_provider.dart';
@@ -82,6 +81,7 @@ class CreateTopicPage extends ConsumerStatefulWidget {
 class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
   /// 富文本导入失败时本次会话降级纯文本
   bool _richFallback = false;
+  bool _pendingRichSwitch = false;
   bool _allowClose = false;
   bool _closePending = false;
   bool _richModeEnabled = false;
@@ -866,6 +866,7 @@ class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
     _contentFocusNode.unfocus();
     setState(() {
       _showPreview = false;
+      _pendingRichSwitch = next == ComposerViewMode.rich;
       _richFallback = next == ComposerViewMode.source;
     });
     if (hadFocus) {
@@ -1339,9 +1340,9 @@ class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
             scrolledUnderElevation: 0,
             // 透明背景下 Material 推导不出状态栏图标亮暗(会给成浅色
             // 图标,浅色主题下隐形),按主题显式指定
-            systemOverlayStyle: theme.brightness == Brightness.dark
-                ? SystemUiOverlayStyle.light
-                : SystemUiOverlayStyle.dark,
+            systemOverlayStyle: ComposerAutoHideAppBar.overlayStyle(
+              theme.brightness,
+            ),
             actions: [
               ComposerHeaderActions(
                 availableWidth:
@@ -1393,18 +1394,6 @@ class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
                         Expanded(
                           child: ComposerPreviewPane(
                             previewing: _showPreview,
-                            previewFooter: ComposerPreviewFooter(
-                              metadata: _buildMetaBar(
-                                categories,
-                                canTagTopics,
-                                tagsAsync,
-                              ),
-                              rich:
-                                  ref
-                                      .watch(preferencesProvider)
-                                      .useRichComposer &&
-                                  !_richFallback,
-                            ),
                             editor: Form(
                               key: _formKey,
                               child: ComposerSwitchFade(
@@ -1463,9 +1452,18 @@ class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
                                                     includeGroups: true,
                                                   ),
                                               onFallbackToPlain: () {
-                                                if (mounted) {
-                                                  setState(
-                                                    () => _richFallback = true,
+                                                if (!mounted) return;
+                                                final notify =
+                                                    _pendingRichSwitch;
+                                                _pendingRichSwitch = false;
+                                                setState(
+                                                  () => _richFallback = true,
+                                                );
+                                                if (notify) {
+                                                  ToastService.showInfo(
+                                                    S
+                                                        .current
+                                                        .composer_richSwitchFailed,
                                                   );
                                                 }
                                               },

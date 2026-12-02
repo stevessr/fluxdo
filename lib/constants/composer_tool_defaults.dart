@@ -13,7 +13,7 @@ const kDefaultSourceVisibleTools = <String>[
 const kDefaultRichVisibleTools = <String>[
   'bold',
   'italic',
-  'heading2',
+  'heading',
   'image',
   'link',
   'bulletList',

@@ -758,13 +758,11 @@ class _DisplayModeSheetBodyState extends ConsumerState<_DisplayModeSheetBody> {
               .watch(preferencesProvider)
               .displayModeRefreshRate;
 
-          // 去重 + 高到低排序
+          // “自动”单独展示，固定帧率只保留正数并按降序排列。
           final uniqueRates = <int>{};
-          for (final m in data.modes) {
-            if (m.refreshRate.isFinite && m.refreshRate.round() > 0 &&
-                m.width == data.active.width && m.height == data.active.height) {
-              uniqueRates.add(m.refreshRate.round());
-            }
+          for (final mode in DisplayRefreshService.validModes(data.modes, data.active)) {
+            final rate = mode.refreshRate.round();
+            if (rate > 0) uniqueRates.add(rate);
           }
           final sortedRates = uniqueRates.toList()
             ..sort((a, b) => b.compareTo(a));

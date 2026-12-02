@@ -87,7 +87,9 @@ jobs:
       - name: Prepare generated directories
         run: mkdir -p assets/certs assets/images/llm
       - name: Install dependencies
-        run: flutter pub get
+        run: |
+          dart tool/sync_ide_sdk.dart --quiet
+          flutter pub get
       - name: Generate localization
         run: dart run tool/gen_l10n.dart
       - name: Check browser picker formatting

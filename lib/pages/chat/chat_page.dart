@@ -589,7 +589,7 @@ class _ChatPageState extends ConsumerState<ChatPage>
                     .where((c) => favoriteIds.contains(c.id))
                     .toList();
 
-                return TabBarView(
+                return DirectionalTabBarView(
                   controller: _tabController,
                   children: [
                     // 收藏 Tab：1:1 私聊 / 多人会话二级分类

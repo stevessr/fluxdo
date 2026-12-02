@@ -75,6 +75,7 @@ jobs:
         run: mkdir -p assets/certs assets/images/llm
       - name: Resolve dependencies and generate localizations
         run: |
+          dart tool/sync_ide_sdk.dart --quiet
           flutter pub get
           dart run tool/gen_l10n.dart
       # 存量文件尚未全部遵循当前 Dart 格式化结果，先保留告警，不阻断回归验证。

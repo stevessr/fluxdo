@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import '../metaverse_plugin_files.dart';
+import '../metaverse_plugin_icons.dart';
 import '../metaverse_captcha_request.dart';
 import '../ui/metaverse_captcha_sheet.dart';
 import '../../../../pages/image_viewer_page.dart';
@@ -219,6 +220,7 @@ class MetaversePluginsController
     final next = InstalledMetaversePlugin(manifest: package.manifest, source: expected.source,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
+      shellIcons: package.icons.pick(InstalledMetaversePlugin.shellIconNamesOf(package.manifest)),
       codeRevision: revision, enabled: expected.enabled,
       suspendedReason: expected.suspendedReason, blockedPermissions: expected.blockedPermissions);
     final control = expected.manifest.tasks.isEmpty ? null : await ref.read(metaverseTaskStoreProvider.future);
@@ -401,6 +403,9 @@ class MetaversePluginsController
       manifest: manifest,
       publisherKey: package.signature?.fingerprint,
       installationId: InstalledMetaversePlugin.newInstallationId(),
+      shellIcons: package.icons.pick(
+        InstalledMetaversePlugin.shellIconNamesOf(manifest),
+      ),
       source: package.source,
       codeRevision: package.revision,
       enabled: manifest.isResourcePack
@@ -455,7 +460,12 @@ class MetaversePluginsController
   Future<void> _writePackage(MetaversePluginPackage package) =>
       switch (package.resourceArchive) {
         final archive? => _store.writeResourceArchive(package.manifest.id, archive),
-        null => _store.writeCode(package.manifest.id, package.code, package.assets),
+        null => _store.writeCode(
+          package.manifest.id,
+          package.code,
+          assets: package.assets,
+          icons: package.icons,
+        ),
       };
 
   Future<void> _prepareRelease(InstalledMetaversePlugin previous, InstalledMetaversePlugin next,
@@ -688,7 +698,7 @@ class MetaversePluginHosts with WidgetsBindingObserver {
       imageCacheSource: jsonEncode([plugin.source, plugin.publisherKey]),
       blockedPermissions: plugin.blockedPermissions,
       store: _ref.read(metaversePluginStoreProvider),
-      codeBundleLoader: plugin.codeRevision == null ? null : () => _ref.read(metaversePluginStoreProvider).readCodeBundleRevision(plugin.id, plugin.codeRevision!),
+      codeRevision: plugin.codeRevision,
       network: _ref.read(metaversePluginNetworkProvider),
       dohNetwork: _ref.read(_pluginDohNetworkProvider),
       canSuggestDoh: () => !NetworkSettingsService.instance.current.dohEnabled,
@@ -1051,6 +1061,7 @@ MetaversePluginHost createDevelopmentPluginHost(Ref ref, {
   required MetaversePluginStore store,
   required MetaverseScriptEngineFactory engineFactory,
   required Future<MetaversePluginCode> Function() codeLoader,
+  MetaversePluginIconSet icons = const MetaversePluginIconSet.empty(),
   required bool Function() active,
   required void Function(BuildContext, String, Map<String, Object?>) navigate,
   void Function(BuildContext, String, Map<String, Object?>)? replace,
@@ -1059,7 +1070,7 @@ MetaversePluginHost createDevelopmentPluginHost(Ref ref, {
   manifest: manifest, store: store, blockedPermissions: blockedPermissions,
   resourceStore: ref.read(metaversePluginStoreProvider),
   network: ref.read(metaversePluginNetworkProvider),
-  engineFactory: engineFactory, codeLoader: codeLoader,
+  engineFactory: engineFactory, codeLoader: codeLoader, icons: icons,
   delegate: _HostDelegate(ref, manifest, developmentStore: store,
     developmentActive: active, developmentNavigate: navigate, developmentReplace: replace, developmentSuspended: suspended),
 );

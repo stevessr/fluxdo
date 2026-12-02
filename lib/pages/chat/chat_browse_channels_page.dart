@@ -131,7 +131,7 @@ class _ChatBrowseChannelsPageState extends ConsumerState<ChatBrowseChannelsPage>
             ),
           ),
           Expanded(
-            child: TabBarView(
+            child: DirectionalTabBarView(
               controller: _tabController,
               children: _statusFilters.map((status) {
                 return _BrowseChannelListView(
@@ -247,7 +247,6 @@ class _BrowseChannelTile extends ConsumerStatefulWidget {
   final BrowseChannelsParams browseParams;
 
   const _BrowseChannelTile({
-    super.key,
     required this.channel,
     required this.isJoined,
     required this.browseParams,

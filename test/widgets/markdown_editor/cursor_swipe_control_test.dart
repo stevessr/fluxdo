@@ -1,12 +1,27 @@
 /// 手势光标:grapheme 移动纯函数 + 滑钮手势步进/选择开关。
 library;
 
+import 'dart:ui' show GestureSettings;
+
+import 'package:common_ui/common_ui.dart' show DirectionalPageView;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fluxdo/l10n/s.dart';
 import 'package:fluxdo/widgets/markdown_editor/cursor_swipe_control.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+Widget _wrapApp(Widget body) => TranslationProvider(
+  child: MaterialApp(
+    locale: const Locale('zh'),
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    supportedLocales: AppLocaleUtils.supportedLocales,
+    home: Scaffold(body: body),
+  ),
+);
+
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues(const {}));
+
   group('moveTextSelectionByGrapheme', () {
     TextEditingValue v(String text, int offset, [int? extent]) =>
         TextEditingValue(
@@ -71,12 +86,10 @@ void main() {
   testWidgets('滑钮:拖动按步进回调;选择开关切 extend', (tester) async {
     final calls = <(int, bool)>[];
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: CursorSwipeControl(
-              onMove: (dir, {required extend}) => calls.add((dir, extend)),
-            ),
+      _wrapApp(
+        Center(
+          child: CursorSwipeControl(
+            onMove: (dir, {required extend}) => calls.add((dir, extend)),
           ),
         ),
       ),
@@ -109,6 +122,7 @@ void main() {
     await tester.pump();
     expect(calls.length, greaterThanOrEqualTo(2));
     expect(calls.every((c) => c.$1 == -1 && c.$2 == true), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('指针模式:start 成功透传二维 delta;start 拒绝则忽略拖动', (tester) async {
@@ -117,17 +131,15 @@ void main() {
     final moves = <Offset>[];
     var ends = 0;
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: CursorSwipeControl(
-              onPointerStart: ({required extend}) {
-                startCalls++;
-                return allowStart;
-              },
-              onPointerMove: moves.add,
-              onPointerEnd: () => ends++,
-            ),
+      _wrapApp(
+        Center(
+          child: CursorSwipeControl(
+            onPointerStart: ({required extend}) {
+              startCalls++;
+              return allowStart;
+            },
+            onPointerMove: moves.add,
+            onPointerEnd: () => ends++,
           ),
         ),
       ),
@@ -161,49 +173,52 @@ void main() {
     expect(ends, 0);
   });
 
-  testWidgets('按下即独占:外层水平拖动(左滑预览类)抢不走滑钮手势', (tester) async {
-    var outerDrags = 0;
+  testWidgets('小触摸阈值下慢拖光标滑钮时外层分页保持原位', (tester) async {
+    tester.view.gestureSettings = GestureSettings(
+      physicalTouchSlop: 8 * tester.view.devicePixelRatio,
+    );
+    addTearDown(tester.view.resetGestureSettings);
+    final pages = PageController();
+    addTearDown(pages.dispose);
     final calls = <(int, bool)>[];
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragUpdate: (_) => outerDrags++,
-            child: Center(
+      _wrapApp(
+        DirectionalPageView(
+          controller: pages,
+          children: [
+            Center(
               child: CursorSwipeControl(
                 onMove: (dir, {required extend}) => calls.add((dir, extend)),
               ),
             ),
-          ),
+            const SizedBox.expand(),
+          ],
         ),
       ),
     );
     final knob = tester.getCenter(
       find.byKey(const ValueKey('cursor-swipe-knob')),
     );
-    final g = await tester.startGesture(knob);
-    for (var i = 0; i < 6; i++) {
-      await g.moveBy(const Offset(-12, 0));
+    final drag = await tester.startGesture(knob);
+    for (final distance in [5.0, 6.0, 40.0]) {
+      await drag.moveBy(Offset(-distance, 0));
       await tester.pump();
     }
-    await g.up();
-    await tester.pump();
-    expect(outerDrags, 0, reason: '外层水平手势颗粒无收');
-    expect(calls, isNotEmpty, reason: '滑钮步进正常');
-    expect(calls.every((c) => c.$1 == -1), isTrue);
+    expect(calls, isNotEmpty);
+    expect(calls.every((c) => c == (-1, false)), isTrue);
+    expect(pages.page, 0);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(pages.page, 0);
   });
 
   testWidgets('首次按下出内联提示,拖动即收,额度耗尽不再出', (tester) async {
-    SharedPreferences.setMockInitialValues(const {});
     final calls = <(int, bool)>[];
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: CursorSwipeControl(
-              onMove: (dir, {required extend}) => calls.add((dir, extend)),
-            ),
+      _wrapApp(
+        Center(
+          child: CursorSwipeControl(
+            onMove: (dir, {required extend}) => calls.add((dir, extend)),
           ),
         ),
       ),
@@ -249,12 +264,8 @@ void main() {
       'cursor_swipe_hint_move_left': 0, // 移动提示已耗尽,只验选择提示
     });
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: CursorSwipeControl(onMove: (dir, {required extend}) {}),
-          ),
-        ),
+      _wrapApp(
+        Center(child: CursorSwipeControl(onMove: (dir, {required extend}) {})),
       ),
     );
     await tester.pump();
@@ -265,5 +276,28 @@ void main() {
     expect(find.text(selectHint), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     expect(find.text(selectHint), findsNothing, reason: '1.8s 自动淡出');
+  });
+
+  testWidgets('支持上下移动菜单时首次提示与单击行为一致', (tester) async {
+    await tester.pumpWidget(
+      _wrapApp(
+        Center(
+          child: CursorSwipeControl(
+            onMove: (dir, {required extend}) {},
+            onMoveVertical: (dir, {required extend}) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final knob = tester.getCenter(
+      find.byKey(const ValueKey('cursor-swipe-knob')),
+    );
+    final g = await tester.startGesture(knob);
+    await tester.pump();
+    expect(find.text('滑动移动光标 · 单击打开方向菜单'), findsOneWidget);
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(find.byType(PopupMenuItem<int>), findsNWidgets(5));
   });
 }

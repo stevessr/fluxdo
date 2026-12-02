@@ -23,6 +23,10 @@ runs:
         channel: stable
         cache: true
 
+    - name: Prepare Flutter SDK
+      shell: bash
+      run: dart tool/sync_ide_sdk.dart --quiet
+
     - name: Verify generator package and source manifest
       shell: bash
       working-directory: packages/stevessr_generator

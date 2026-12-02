@@ -66,7 +66,9 @@ jobs:
         run: mkdir -p assets/certs
 
       - name: Resolve packages
-        run: flutter pub get
+        run: |
+          dart tool/sync_ide_sdk.dart --quiet
+          flutter pub get
 
       - name: Generate localization code
         run: dart run tool/gen_l10n.dart

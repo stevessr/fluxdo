@@ -1,5 +1,5 @@
 import 'package:common_ui/common_ui.dart'
-    show UiShapesContext, InteractionPageRoute;
+    show DirectionalTabBarView, InteractionPageRoute, UiShapesContext;
 import 'package:app_icons/app_icons.dart';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
@@ -153,7 +153,7 @@ class _UserInvitesPageState extends State<UserInvitesPage>
       ),
       body: !_canSeeInviteDetails
           ? _PermissionView(strings: _strings(context))
-          : TabBarView(
+          : DirectionalTabBarView(
               controller: _tabController,
               children: [
                 for (final filter in _InviteFilter.values)

@@ -55,8 +55,7 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
   @override
   BookmarkSyncState build() => const BookmarkSyncState();
 
-  /// 进页面时的数据保鲜:本地空 → 全量(首次);全量到期(24h)→ 全量;
-  /// 否则增量,且带节流窗口。进行中重复调用直接跳过。
+  /// 进入书签页时按节流窗口保鲜首屏，进行中重复调用直接跳过。
   Future<void> ensureFreshness({bool force = false}) async {
     if (_inFlight != null) return;
     final completer = Completer<void>();
@@ -69,6 +68,10 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
     }
   }
 
+  /// 进页面时的轻量首屏保鲜：
+  ///
+  /// 已移除后台自动全量翻页对账与 24h 全扫（避免多页连刷叠加触发 CF 429）。
+  /// 仅在超过节流窗口（或 force=true）时拉取第一页 upsert 首屏缓存，后续页走在线分页。
   Future<void> _ensureFreshness({required bool force}) async {
     final accountId = await _accountId();
     if (accountId == null || !ref.mounted) return;
@@ -90,18 +93,8 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
       await _run(
         accountId,
         reconciler,
-        mode: ReconcileMode.full,
+        mode: ReconcileMode.pullToRefresh,
         initial: true,
-      );
-      return;
-    }
-
-    if (reconciler.isFullReconcileDue(accountId)) {
-      await _run(
-        accountId,
-        reconciler,
-        mode: ReconcileMode.full,
-        initial: false,
       );
       return;
     }
@@ -115,12 +108,12 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
     await _run(
       accountId,
       reconciler,
-      mode: ReconcileMode.incremental,
+      mode: ReconcileMode.pullToRefresh,
       initial: false,
     );
   }
 
-  /// 手动全量对账(工具栏 sync 按钮):无视节流;已有对账进行中时返回 null。
+  /// 手动刷新首屏（不再执行全库多页扫描，保护账号避免限流）。
   Future<ReconcileReport?> manualFullSync() async {
     if (_inFlight != null) return null;
     final completer = Completer<void>();
@@ -139,7 +132,7 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
       return await _run(
         accountId,
         reconciler,
-        mode: ReconcileMode.full,
+        mode: ReconcileMode.pullToRefresh,
         initial: localEmpty,
       );
     } finally {
@@ -204,9 +197,15 @@ class BookmarkSyncController extends Notifier<BookmarkSyncState> {
     );
     ReconcileReport? report;
     try {
-      report = mode == ReconcileMode.full
-          ? await reconciler.fullReconcile(accountId)
-          : await reconciler.incrementalReconcile(accountId);
+      report = switch (mode) {
+        ReconcileMode.full => await reconciler.fullReconcile(accountId),
+        ReconcileMode.incremental => await reconciler.incrementalReconcile(
+          accountId,
+        ),
+        ReconcileMode.pullToRefresh => await reconciler.pullToRefresh(
+          accountId,
+        ),
+      };
     } catch (_) {
       report = null;
     }

@@ -63,6 +63,7 @@ jobs:
         run: mkdir -p assets/certs assets/images/llm
       - name: Resolve dependencies and generate localizations
         run: |
+          dart tool/sync_ide_sdk.dart --quiet
           flutter pub get
           dart run tool/gen_l10n.dart
       - name: Analyze navigation and reactions

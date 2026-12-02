@@ -122,10 +122,12 @@ class MetaversePluginManagementPage extends ConsumerWidget {
                   ),
                   child: MetaversePluginTile(
                     name: plugin.manifest.localizedName(context.l10n.localeName),
-                    icon: plugin.manifest.icon,
+                    iconAsset: plugin.shellIcons.resolve(plugin.manifest.icon),
                     metadata: [
-                      if (plugin.manifest.isResourcePack) context.l10n.metaverse_resourcePlugin,
-                      plugin.manifest.author, plugin.manifest.version,
+                      if (plugin.manifest.isResourcePack)
+                        context.l10n.metaverse_resourcePlugin,
+                      plugin.manifest.author,
+                      plugin.manifest.version,
                     ].join(' · '),
                     status: MetaversePluginStatus(plugin: plugin, report: reports[plugin.id]),
                     trailing: const Icon(Symbols.chevron_right_rounded),

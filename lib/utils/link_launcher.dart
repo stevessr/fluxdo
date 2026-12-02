@@ -37,11 +37,17 @@ import 'discourse_url_parser.dart';
 import 'category_navigation.dart';
 import 'dialog_utils.dart';
 import 'link_security.dart';
+import 'platform_utils.dart';
 import 'url_helper.dart';
 
 const _browserChannel = MethodChannel('com.github.lingyan000.fluxdo/browser');
 
 enum LinkOpenMode { preference, inApp, ask, external }
+
+bool get _backgroundClick =>
+    PlatformUtils.isDesktop &&
+    (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed);
 
 /// 检查 URL 是否属于站点内部链接（主域名或子域名）
 bool isInternalUrl(Uri uri) {
@@ -95,7 +101,9 @@ Future<void> launchExternalLink(
   Future<void> Function(String url)? showBlocked,
   bool preferSessionBrowser = false,
   LinkOpenMode mode = LinkOpenMode.preference,
+  bool? background,
 }) async {
+  final inBackground = background ?? _backgroundClick;
   if (url.isEmpty) return;
   final uri = Uri.tryParse(url);
   if (uri == null) return;
@@ -153,7 +161,7 @@ Future<void> launchExternalLink(
   };
 
   if (preferInApp && (uri.scheme == 'http' || uri.scheme == 'https')) {
-    WebViewPage.open(context, url);
+    WebViewPage.open(context, url, background: inBackground);
     return;
   }
 
@@ -167,7 +175,7 @@ Future<void> launchExternalLink(
   if (!context.mounted) return;
   if (uri.scheme == 'https' || uri.scheme == 'http') {
     if (await launchInExternalBrowser(url)) return;
-    if (context.mounted) WebViewPage.open(context, url);
+    if (context.mounted) WebViewPage.open(context, url, background: inBackground);
   } else {
     ToastService.showError(context.l10n.common_cannotOpenBrowser);
   }
@@ -196,7 +204,9 @@ Future<void> launchContentLink(
   void Function(int topicId, String? topicSlug, int? postNumber)?
   onInternalLinkTap,
   void Function(String url)? onDownloadAttachment,
+  bool? background,
 }) async {
+  final inBackground = background ?? _backgroundClick;
   if (url.isEmpty) return;
   if (url.startsWith('//')) url = UrlHelper.resolveUrl(url);
   if (url.startsWith('upload://')) {
@@ -254,6 +264,18 @@ Future<void> launchContentLink(
   }
   if (internal && DiscourseUrlParser.parseMiniApp(url) != null) {
     await WebViewPage.open(context, UrlHelper.resolveUrl(url), title: '站内应用');
+    return;
+  }
+
+  if (inBackground &&
+      internal &&
+      !_isUploadLink(url) &&
+      !_isImageLinkUrl(url)) {
+    await WebViewPage.open<void>(
+      context,
+      UrlHelper.resolveUrl(url),
+      background: true,
+    );
     return;
   }
 
@@ -375,7 +397,7 @@ Future<void> launchContentLink(
     }
     // 没有回调时用 WebView 打开
     final fullUrl = UrlHelper.resolveUrl(url);
-    WebViewPage.open(context, fullUrl);
+    WebViewPage.open(context, fullUrl, background: inBackground);
     return;
   }
 
@@ -462,12 +484,12 @@ Future<void> launchContentLink(
   // 8. 其他站点内部链接（主域名或子域名、相对路径）→ 内置浏览器
   if (internal) {
     final fullUrl = UrlHelper.resolveUrl(url);
-    WebViewPage.open(context, fullUrl);
+    WebViewPage.open(context, fullUrl, background: inBackground);
     return;
   }
 
-  // 9. 外部链接 → 根据用户偏好决定
-  await launchExternalLink(context, url);
+  // 外部链接 → 根据用户偏好决定
+  await launchExternalLink(context, url, background: inBackground);
 }
 
 /// Let the user choose an installed browser for an ordinary HTTP(S) URL.

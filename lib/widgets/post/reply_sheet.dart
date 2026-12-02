@@ -167,7 +167,7 @@ Future<Post?> showReplySheet({
       context: context,
       isScrollControlled: true,
       respectPopScopeOnDrag: true,
-      useSafeArea: false,
+      useSafeArea: true,
       backgroundColor: Colors.transparent,
       shortcutSurface: shortcutSurface,
       // 动态帖子位于弹层下方时，全屏实时模糊会被每个动画帧重新计算，
@@ -204,7 +204,7 @@ Future<Post?> showEditSheet({
       context: context,
       isScrollControlled: true,
       respectPopScopeOnDrag: true,
-      useSafeArea: false,
+      useSafeArea: true,
       backgroundColor: Colors.transparent,
       shortcutSurface: shortcutSurface,
       blur: false,
@@ -342,6 +342,7 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
 
   /// 富文本导入失败(cook 不可用)时本次会话降级纯文本
   bool _richFallback = false;
+  bool _pendingRichSwitch = false;
   bool _allowClose = false;
   bool _closePending = false;
   bool _richModeEnabled = false;
@@ -397,7 +398,12 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
     final text = _contentController.text;
     return SingleChildScrollView(
       key: const ValueKey('reply-preview'),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        12,
+        16,
+        12 + MediaQuery.paddingOf(context).bottom,
+      ),
       child: text.trim().isEmpty
           ? Text(
               S.current.editor_noContent,
@@ -448,6 +454,7 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
     _contentFocusNode.unfocus();
     setState(() {
       _showPreview = false;
+      _pendingRichSwitch = next == ComposerViewMode.rich;
       _richFallback = next == ComposerViewMode.source;
     });
     if (hadFocus) {
@@ -1891,8 +1898,7 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
     final theme = Theme.of(context);
 
     // 使用 FractionallySizedBox 固定 0.95 高度
-    // SafeArea(bottom: false)：顶部安全区域由 SafeArea 处理，
-    // 底部安全区域由 ChatBottomPanelContainer 内部管理，避免双重底部间距
+    // 普通弹框由路由避让顶部，变形弹框在这里避让；底部由编辑器或预览处理。
     // CallbackShortcuts 包整个弹层:Cmd/Ctrl+Enter 提交(对齐 Discourse
     // composer),焦点在标题输入框时同样生效;守卫与发送按钮一致。
     // 停靠形态高度由宿主决定：不占 95%、不处理顶部安全区
@@ -2019,14 +2025,6 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
                       Expanded(
                         child: ComposerPreviewPane(
                           previewing: _showPreview,
-                          previewFooter: ComposerPreviewFooter(
-                            metadata: _buildReplyContext(),
-                            rich:
-                                ref
-                                    .watch(preferencesProvider)
-                                    .useRichComposer &&
-                                !_richFallback,
-                          ),
                           preview: _buildPreview(theme),
                           editor: ComposerSwitchFade(
                             child:
@@ -2081,9 +2079,17 @@ class _ReplySheetState extends ConsumerState<ReplySheet>
                                                       !_isInPrivateMessageContext,
                                                 ),
                                             onFallbackToPlain: () {
-                                              if (mounted) {
-                                                setState(
-                                                  () => _richFallback = true,
+                                              if (!mounted) return;
+                                              final notify = _pendingRichSwitch;
+                                              _pendingRichSwitch = false;
+                                              setState(
+                                                () => _richFallback = true,
+                                              );
+                                              if (notify) {
+                                                ToastService.showInfo(
+                                                  S
+                                                      .current
+                                                      .composer_richSwitchFailed,
                                                 );
                                               }
                                             },

@@ -23,12 +23,14 @@ import 'message_bus/topic_tracking_providers.dart';
 import 'ldc_providers.dart';
 import 'chat_providers.dart';
 import 'cdk_providers.dart';
+import 'directory_providers.dart';
 import '../modules/metaverse/plugin/providers/metaverse_plugin_providers.dart';
 
 class AppStateRefresher {
   AppStateRefresher._();
 
   static DateTime? _lastRefreshTime;
+  static int? _lastRefreshGeneration;
   static int _refreshEpoch = 0;
 
   /// 调用方用 [ProviderScope.containerOf] 取 container 后传入，
@@ -42,18 +44,23 @@ class AppStateRefresher {
     // 去抖：2 秒内重复调用直接跳过（如 authStateProvider listener + _goToLogin 同时触发）。
     // 多账号切换等关键路径用 force=true 绕过去抖，确保切换后状态必然刷新。
     final now = DateTime.now();
+    final generation = AuthSession().generation;
+    final sessionChanged = _lastRefreshGeneration != generation;
     if (!force &&
+        !sessionChanged &&
         _lastRefreshTime != null &&
         now.difference(_lastRefreshTime!) < const Duration(seconds: 2)) {
       return;
     }
     _lastRefreshTime = now;
+    _lastRefreshGeneration = generation;
     final refreshEpoch = ++_refreshEpoch;
 
     // 第一批：主页渲染必需（用户信息 + 分类 + 话题列表）。账号切换会先
     // 原子刷新 currentUser，再用 refreshCurrentUser=false 刷其余状态，避免
     // 第二次 invalidate 把刚提交的目标身份重新打回 loading/游客外观。
     if (refreshCurrentUser) {
+      if (sessionChanged) container.invalidate(currentUsernameProvider);
       container.invalidate(currentUserProvider);
     }
     for (final refresh in _coreRefreshers) {
@@ -82,6 +89,7 @@ class AppStateRefresher {
     await Future.wait([
       container.read(currentUserProvider.notifier).clearCache(),
       container.read(userSummaryProvider.notifier).clearCache(),
+      container.read(connectStatsProvider.notifier).clearCache(),
     ]);
     if (!AuthSession().isValid(generation)) return;
     container.read(bookmarkNameSuggestionsProvider.notifier).clearCache();
@@ -264,6 +272,7 @@ class AppStateRefresher {
     (c) => c.invalidate(messageBusInitProvider),
     (c) => c.invalidate(ldcUserInfoProvider),
     (c) => c.invalidate(cdkUserInfoProvider),
+    (c) => c.invalidate(connectStatsProvider),
     // 多账号切换相关：私信收件箱/已发送、聊天频道列表都是按账号返回的
     (c) => c.invalidate(pmInboxProvider),
     (c) => c.invalidate(pmSentProvider),

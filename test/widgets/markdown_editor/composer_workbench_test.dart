@@ -89,7 +89,7 @@ Future<void> _pump(
     ),
   );
   SharedPreferences.setMockInitialValues({
-    ChatBottomContainerPrefKey.keyboardHeight: ?cachedKeyboardHeight,
+    ChatBottomContainerPrefKey.keyboardHeightLandscape: ?cachedKeyboardHeight,
   });
   final prefs = await SharedPreferences.getInstance();
   await tester.runAsync(() async {
@@ -1107,7 +1107,7 @@ void main() {
     const picker = MethodChannel('plugins.flutter.io/image_picker');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       picker,
-      (_) async => ['/模拟/组内图片.png'],
+      (_) async => ['test/fixtures/ocr/alpha.png'],
     );
     addTearDown(
       () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -1115,6 +1115,17 @@ void main() {
         null,
       ),
     );
+
+    Future<void> waitForWidget(Finder finder) async {
+      for (var i = 0; i < 40 && finder.evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(finder, findsOneWidget);
+    }
+
     final controller = TextEditingController();
     await _pump(tester, RichComposerEditor(controller: controller));
     await tester.pump(const Duration(milliseconds: 800));
@@ -1131,22 +1142,21 @@ void main() {
     await tester.pump();
     final group = editor.state.blocks.whereType<IslandBlock>().single;
     editor.onAddGridImages!(group.id);
-    await tester.pump();
+    final dialog = find.byType(ImageUploadDialog);
+    await waitForWidget(dialog);
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(ImageUploadDialog), findsOneWidget);
-    Navigator.of(tester.element(find.byType(ImageUploadDialog)))
-        .pop(ImageUploadResult(path: '/模拟/组内图片.png', originalName: '组内图片.png'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    // 文件不存在让真实上传入口在本地失败，无需发送网络请求。
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    // 选图阶段要读取真实图片，确认后才用不存在的文件触发本地上传失败。
+    final missingUpload = ImageUploadResult(
+      path: '/模拟/组内图片.png',
+      originalName: '组内图片.png',
     );
+    Navigator.of(tester.element(dialog)).pop(missingUpload);
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await waitForWidget(find.text(S.current.common_retry));
     expect(find.byType(UploadGridTile), findsOneWidget);
     expect(find.byType(UploadTaskCard), findsNothing);
     expect(find.textContaining(S.current.editorUploads_title), findsNothing);
-    expect(find.text(S.current.common_retry), findsOneWidget);
     await tester.tap(find.byIcon(Icons.refresh_rounded));
     await tester.pump();
     expect(find.byTooltip(S.current.common_cancel), findsOneWidget);
@@ -2177,7 +2187,7 @@ void main() {
           tester
               .getSize(find.byKey(const ValueKey('composer-keyboard-space')))
               .height,
-          24,
+          0,
         );
         await tester.tap(find.byTooltip(S.current.composer_expandToolbar));
         await tester.pump();
@@ -2231,7 +2241,10 @@ void main() {
       final space = find.byKey(const ValueKey('composer-keyboard-space'));
       final surface = find.byKey(const ValueKey('composer-island-surface'));
       final initial = tester.getRect(surface);
-      expect(tester.getSize(space).height, 20);
+      final canvas = find.byKey(const ValueKey('composer-writing-canvas'));
+      expect(tester.getRect(canvas).bottom, 760);
+      expect(initial.bottom, 760 - 20 - kComposerIslandBottomGap);
+      expect(tester.getSize(space).height, 0);
 
       // Android 的终态通知可以早于原生动画第一帧，不能拿它直接占位。
       ChatBottomContainerListenerManager().flutterApi.keyboardHeight(300);
@@ -2259,7 +2272,7 @@ void main() {
         tester.view.viewInsets = FakeViewPadding(bottom: height);
         await tester.pump(const Duration(milliseconds: 16));
         final reserved = height < 20 ? 20.0 : height;
-        expect(tester.getSize(space).height, reserved);
+        expect(tester.getSize(space).height, height);
         final expectedGap = height > 20.0 ? 0.0 : kComposerIslandBottomGap;
         expect(
           tester.getRect(surface).bottom,

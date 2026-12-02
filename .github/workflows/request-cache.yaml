@@ -32,7 +32,9 @@ jobs:
         run: mkdir -p assets/certs
 
       - name: Install dependencies
-        run: flutter pub get
+        run: |
+          dart tool/sync_ide_sdk.dart --quiet
+          flutter pub get
 
       - name: Check formatting
         shell: bash

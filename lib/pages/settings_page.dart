@@ -22,11 +22,11 @@ import 'about_page.dart';
 import 'account_manage_page.dart';
 import 'appearance_page.dart';
 import 'bottom_nav_settings_page.dart';
+import 'cloud_bookmark_settings_page.dart';
 import 'custom_settings_page.dart';
-import 'installed_plugins_page.dart';
 import 'data_management_page.dart';
+import 'installed_plugins_page.dart';
 import 'network_settings_page/network_settings_page.dart';
-import 'notion_settings_page.dart';
 import 'preferences_page.dart';
 import 'reading_settings_page.dart';
 import 'shortcut_settings_page.dart';
@@ -350,7 +350,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       children: [
         SegmentedCardGroup(
           children: [
-
             FutureBuilder<PicoVrCapabilities>(
               future: PicoVrService.instance.capabilities,
               builder: (context, snapshot) {
@@ -371,8 +370,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   onTap: () async {
                     final opened = await PicoVrService.instance.openNewWindow();
                     if (!context.mounted || opened) return;
-                    final status =
-                        await PicoVrService.instance.getWindowStatus();
+                    final status = await PicoVrService.instance
+                        .getWindowStatus();
                     if (!context.mounted) return;
                     final atCapacity = status?.isAtCapacity == true;
                     ScaffoldMessenger.of(context).showSnackBar(
@@ -380,11 +379,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         content: Text(
                           atCapacity
                               ? (chinese
-                                  ? '已达到最多${capabilities.maxWindows}个窗口，请先关闭一个'
-                                  : 'Maximum of ${capabilities.maxWindows} windows reached; close one first')
+                                    ? '已达到最多${capabilities.maxWindows}个窗口，请先关闭一个'
+                                    : 'Maximum of ${capabilities.maxWindows} windows reached; close one first')
                               : (chinese
-                                  ? 'PICO 系统未能创建新的原生窗口'
-                                  : 'PICO could not create a native window'),
+                                    ? 'PICO 系统未能创建新的原生窗口'
+                                    : 'PICO could not create a native window'),
                         ),
                       ),
                     );
@@ -422,7 +421,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 icon: Icons.extension_rounded,
                 iconColor: Colors.teal,
                 title: l10n.externalPlugin_title,
-                onTap: () => _openSettingsPage((_) => const InstalledPluginsPage()),
+                onTap: () =>
+                    _openSettingsPage((_) => const InstalledPluginsPage()),
               ),
             _buildOptionTile(
               icon: Symbols.network_check_rounded,
@@ -451,10 +451,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               onTap: () => _openSettingsPage((_) => const DataManagementPage()),
             ),
             _buildOptionTile(
-              icon: Symbols.cloud_sync_rounded,
+              icon: Symbols.bookmarks_rounded,
               iconColor: context.appColors.deepPurple,
-              title: l10n.notion_title,
-              onTap: () => _openSettingsPage((_) => const NotionSettingsPage()),
+              title: l10n.bookmarkSync_settingsTitle,
+              onTap: () =>
+                  _openSettingsPage((_) => const CloudBookmarkSettingsPage()),
             ),
             if (PlatformUtils.isDesktop)
               _buildOptionTile(

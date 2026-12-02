@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:rfw/formats.dart';
 
 import 'metaverse_plugin_assets.dart';
+import 'metaverse_plugin_icons.dart';
 import 'metaverse_plugin_manifest.dart';
 import 'metaverse_plugin_network.dart';
 import 'metaverse_plugin_store.dart';
@@ -21,6 +22,7 @@ class MetaversePluginPackage {
     required this.source,
     required this.code,
     this.assets = const MetaversePluginAssetSet.empty(),
+    this.icons = const MetaversePluginIconSet.empty(),
     this.signature,
   }) : resourceArchive = null;
 
@@ -30,19 +32,22 @@ class MetaversePluginPackage {
     required MetaverseResourceArchive this.resourceArchive,
     this.signature,
   }) : code = (ui: '', script: ''),
-       assets = const MetaversePluginAssetSet.empty();
+       assets = const MetaversePluginAssetSet.empty(),
+       icons = const MetaversePluginIconSet.empty();
 
   final MetaversePluginManifest manifest;
   final String source;
   final MetaversePluginCode code;
 
-  /// 包自带素材（base64 已解码），安装后随代码同版本保存。
+  /// 脚本包内嵌的图片素材与 SVG 图标随代码保存为同一修订。
   final MetaversePluginAssetSet assets;
+  final MetaversePluginIconSet icons;
   final MetaverseResourceArchive? resourceArchive;
   final MetaversePackageSignature? signature;
 
-  String get revision => resourceArchive?.revision ??
-      MetaversePluginStore.revisionOf(code, assets);
+  String get revision =>
+      resourceArchive?.revision ??
+      MetaversePluginStore.revisionOf(code, assets: assets, icons: icons);
 }
 
 class MetaversePluginInstallException implements Exception {
@@ -70,7 +75,7 @@ class MetaversePluginInstaller {
   final MetaversePluginNetwork _network;
   final List<String> reservedHosts;
 
-  /// 文件包含清单、两个文本资源和可选的自带素材；素材按 base64 计入整包。
+  /// 脚本包的清单、两个代码文件和可选的内嵌素材与图标均计入整包。
   static const maxBundleBytes = 2 * 1024 * 1024;
   Future<MetaversePluginPackage> importBundle(
     Stream<List<int>> stream, {String? source, String? expectedDigest}
@@ -117,9 +122,21 @@ class MetaversePluginInstaller {
     } on FormatException catch (error) {
       throw MetaversePluginInstallException('插件素材无效: ${error.message}');
     }
-    final package = _checkedFiles(manifest, files, source ?? 'file:${manifest.id}');
-    return MetaversePluginPackage(manifest: package.manifest, source: package.source, code: package.code,
-      assets: assets, signature: MetaversePackageSignature.verify(bundle));
+    final MetaversePluginIconSet icons;
+    try {
+      icons = MetaversePluginIconSet.parse(bundle['icons']);
+    } on FormatException catch (error) {
+      throw MetaversePluginInstallException('插件图标无效: ${error.message}');
+    }
+    final code = _checkedFiles(manifest, files);
+    return MetaversePluginPackage(
+      manifest: manifest,
+      source: source ?? 'file:${manifest.id}',
+      code: code,
+      assets: assets,
+      icons: icons,
+      signature: MetaversePackageSignature.verify(bundle),
+    );
   }
 
   Future<MetaversePluginPackage> _importResourceArchive(
@@ -151,10 +168,9 @@ class MetaversePluginInstaller {
     }
   }
 
-  MetaversePluginPackage _checkedFiles(
+  MetaversePluginCode _checkedFiles(
     MetaversePluginManifest manifest,
     Map<String, dynamic> files,
-    String source,
   ) {
     final ui = files[manifest.uiPath], script = files[manifest.scriptPath];
     if (ui is! String ||
@@ -164,11 +180,7 @@ class MetaversePluginInstaller {
       throw const MetaversePluginInstallException('插件资源缺失或过大');
     }
     validateUi(manifest, ui);
-    return MetaversePluginPackage(
-      manifest: manifest,
-      source: source,
-      code: (ui: ui, script: script),
-    );
+    return (ui: ui, script: script);
   }
 
   /// 远程清单分发脚本，.fluxplugin 地址分发完整插件包。

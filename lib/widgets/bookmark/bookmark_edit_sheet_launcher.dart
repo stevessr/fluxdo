@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/topic.dart';
 import '../../providers/bookmark_name_suggestions_provider.dart';
 import '../../providers/bookmarks_repository.dart';
+import '../../services/auth_session.dart';
 import '../../services/discourse/discourse_service.dart';
 import '../../services/log/bookmark_edit_trace.dart';
 import '../../providers/core_providers.dart';
@@ -21,6 +24,8 @@ Future<BookmarkEditResult?> showBookmarkEditSheetWithCachedNames(
   int? topicId,
   int? postId,
 }) async {
+  final generation = AuthSession().generation;
+  final container = ProviderScope.containerOf(context, listen: false);
   final resolvedTraceId = traceId ?? createBookmarkEditTraceId();
   final suggestionsNotifier = ref.read(
     bookmarkNameSuggestionsProvider.notifier,
@@ -90,6 +95,8 @@ Future<BookmarkEditResult?> showBookmarkEditSheetWithCachedNames(
     return null;
   }
 
+  if (!AuthSession().isValid(generation)) return null;
+
   if (result.deleted) {
     suggestionsNotifier.markDirty();
   } else {
@@ -98,7 +105,18 @@ Future<BookmarkEditResult?> showBookmarkEditSheetWithCachedNames(
 
   // 统一写穿透 BookmarksRepository：所有书签编辑入口（书签页 / 详情页 /
   // 帖子 footer / 预览卡）共用 launcher，本地缓存的同步收敛在这一处。
-  await _syncToBookmarkRepository(ref, bookmarkId: bookmarkId, result: result);
+  // 不阻塞返回，让调用方可以立刻更新界面状态；若乐观删除服务端失败则回滚缓存。
+  final service = container.read(discourseServiceProvider);
+  final repo = container.read(bookmarksRepositoryProvider);
+  unawaited(
+    _syncToBookmarkRepository(
+      service: service,
+      repo: repo,
+      generation: generation,
+      bookmarkId: bookmarkId,
+      result: result,
+    ),
+  );
 
   writeBookmarkEditTrace(
     phase: 'launcher_completed',
@@ -115,24 +133,36 @@ Future<BookmarkEditResult?> showBookmarkEditSheetWithCachedNames(
   return result;
 }
 
-Future<void> _syncToBookmarkRepository(
-  WidgetRef ref, {
+Future<void> _syncToBookmarkRepository({
+  required DiscourseService service,
+  required BookmarksRepository repo,
+  required int generation,
   required int bookmarkId,
   required BookmarkEditResult result,
 }) async {
-  final DiscourseService service = ref.read(discourseServiceProvider);
-  final accountId = await service.getUsername();
-  if (accountId == null) return;
-  final repo = ref.read(bookmarksRepositoryProvider);
-  if (result.deleted) {
-    await repo.deleteOne(accountId, bookmarkId);
-    return;
+  try {
+    final accountId = await service.getCurrentUsername();
+    if (accountId == null || !AuthSession().isValid(generation)) return;
+    if (result.deleted) {
+      final backup = await repo.findOne(accountId, bookmarkId);
+      await repo.deleteOne(accountId, bookmarkId);
+      final deleteCompleted = result.deleteCompleted;
+      if (deleteCompleted != null) {
+        final succeeded = await deleteCompleted;
+        if (!succeeded && backup != null) {
+          await repo.upsertOne(accountId, backup);
+        }
+      }
+      return;
+    }
+    await repo.applyMetadataChange(
+      accountId,
+      bookmarkId,
+      name: result.name,
+      reminderAt: result.reminderAt,
+      bookmarkUpdatedAt: DateTime.now().toUtc(),
+    );
+  } catch (_) {
+    // 缓存同步失败无害，下次刷新会纠正
   }
-  await repo.applyMetadataChange(
-    accountId,
-    bookmarkId,
-    name: result.name,
-    reminderAt: result.reminderAt,
-    bookmarkUpdatedAt: DateTime.now().toUtc(),
-  );
 }

@@ -17,12 +17,17 @@ import 'forum_preferences/forum_preferences_page.dart';
 import 'groups_page.dart';
 import 'forum_preferences/status_dialog.dart';
 import '../services/preloaded_data_service.dart';
+import '../services/browser_tabs.dart';
+import '../widgets/browser/browser_entry_scope.dart';
 import 'login_page.dart';
 import 'qr_login_display_page.dart';
 import 'browsing_history_page.dart';
 import 'bookmarks_page.dart';
 import 'export_history_page.dart';
-import 'my_browser_page.dart';
+import 'webview_page.dart';
+import 'download_list_page.dart';
+import '../models/download_item.dart';
+import '../providers/download_provider.dart';
 import 'my_topics_page.dart';
 import 'my_badges_page.dart';
 import 'user_profile_page.dart';
@@ -51,6 +56,9 @@ import '../providers/ldc_providers.dart';
 import '../widgets/ldc_balance_card.dart';
 import '../providers/cdk_providers.dart';
 import '../widgets/cdk_balance_card.dart';
+import '../models/profile_stats_config.dart';
+import '../providers/directory_providers.dart';
+import '../providers/profile_stats_provider.dart';
 import '../widgets/profile_stats_card.dart';
 import '../widgets/common/spotlight_overlay.dart';
 import 'profile_stats_edit_page.dart';
@@ -84,10 +92,10 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
   bool _ldcProcessing = false;
   bool _cdkProcessing = false;
 
-  // 余额卡片(CDK/LDC)是否已可渲染:仅在本页首次成为活跃 tab 后置 true。
-  // 避免 IndexedStack 冷启动预构建本页时,balance card 的 watch 就触发
-  // cdk/ldc user-info 请求(撞上 cdk 子域冷启动的 CF 挑战窗口)。
-  bool _balanceEverActive = false;
+  // 子域卡片（CDK/LDC 余额、connect.linux.do 统计）是否已允许请求:
+  // 仅在本页首次成为活跃 tab 后置 true，避免 IndexedStack 冷启动预构建本页时
+  // 提前触发子域请求（撞上冷启动 CF 挑战窗口 / SSO 限流）。
+  bool _everActive = false;
 
   // 统计卡片引导
   static const String _guideKey = 'profile_stats_card_guide_shown';
@@ -100,8 +108,8 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     _scrollController = ScrollController();
     _scrollController.addListener(_onScroll);
     _rightScrollController = ScrollController();
-    // 启动即为活跃 tab(如默认进入本页)时允许立即渲染;否则等首次切入。
-    _balanceEverActive = widget.isActive;
+    // 启动即为活跃 tab(如默认进入本页)时允许立即请求;否则等首次切入。
+    _everActive = widget.isActive;
   }
 
   @override
@@ -109,9 +117,9 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     super.didUpdateWidget(oldWidget);
     // tab 切换时 isActive 变化
     if (widget.isActive && !oldWidget.isActive) {
-      // 首次切入本页才渲染余额卡片(触发 cdk/ldc 请求),避免冷启动预构建即请求。
+      // 首次切入本页才触发余额与 connect 统计请求,避免冷启动预构建即请求。
       // didUpdateWidget 后 framework 会自动 rebuild,无需 setState。
-      _balanceEverActive = true;
+      _everActive = true;
       if (!_guideShown) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _tryShowStatsGuide();
@@ -130,13 +138,13 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     final generation = AuthSession().generation;
     if (showAppBarIndicator) setState(() => _isRefreshing = true);
     try {
-      // LDC/CDK provider 现在只 watch currentUser.username，
+      // LDC/CDK 与 connectStats 现在都只 watch currentUser.username，
       // refreshSilently 不会再连带触发它们 rebuild，需要显式刷新
       final prefs = ref.read(sharedPreferencesProvider);
       final username = await ref
           .read(discourseServiceProvider)
           .getCurrentUsername();
-      if (!AuthSession().isValid(generation)) return;
+      if (!mounted || !AuthSession().isValid(generation)) return;
       // 开关状态按账号隔离存储，键名统一走 AccountManager 的命名规则。
       bool enabledFor(String baseKey) =>
           username != null &&
@@ -144,9 +152,13 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
               false);
       final ldcEnabled = enabledFor(LdcUserInfoNotifier.enabledKey);
       final cdkEnabled = enabledFor(CdkUserInfoNotifier.enabledKey);
+      final useConnectStats =
+          ref.read(profileStatsConfigProvider).dataSource ==
+          StatsDataSource.connect;
       await Future.wait([
         ref.read(currentUserProvider.notifier).refreshSilently(force: true),
         ref.read(userSummaryProvider.notifier).refresh(),
+        if (useConnectStats) ref.read(connectStatsProvider.notifier).refresh(),
         if (ldcEnabled && !_ldcProcessing)
           ref.read(ldcUserInfoProvider.notifier).refresh(),
         if (cdkEnabled && !_cdkProcessing)
@@ -681,7 +693,7 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
   Widget _buildBalanceCards() {
     // 仅本页首次成为活跃 tab 后才渲染余额卡片;未激活时返回空,不建 Consumer、
     // 不 watch provider,从而不触发 cdk/ldc user-info 请求。
-    if (!_balanceEverActive) return const SizedBox.shrink();
+    if (!_everActive) return const SizedBox.shrink();
     return Consumer(
       builder: (context, ref, _) {
         final prefs = ref.watch(sharedPreferencesProvider);
@@ -758,6 +770,7 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
       children: [
         ProfileStatsCard(
           statsCardKey: _statsCardKey,
+          enableConnectFetch: _everActive,
           onEdit: () => Navigator.push(
             context,
             InteractionPageRoute(builder: (_) => const ProfileStatsEditPage()),
@@ -1017,6 +1030,14 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
   }
 
   Widget _buildSystemAndToolsCard(ThemeData theme) {
+    final browserTabs = ref.watch(browserTabsProvider);
+    final activeDownloads = ref.watch(
+      downloadProvider.select(
+        (items) => items
+            .where((item) => item.status == DownloadItemStatus.downloading)
+            .length,
+      ),
+    );
     return SegmentedCardGroup(
       children: [
         _buildOptionTile(
@@ -1024,13 +1045,35 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
           title: context.l10n.miniApp_title,
           onTap: () => openMiniAppGallery(context),
         ),
+        ListenableBuilder(
+          listenable: browserTabs,
+          builder: (context, _) {
+            final count = browserTabs.minimizedBrowserPageCount;
+            return _buildOptionTile(
+              icon: Symbols.language_rounded,
+              iconColor: context.appColors.blue,
+              title: context.l10n.profile_myBrowser,
+              subtitle: count > 0
+                  ? context.l10n.webview_continueBrowsing
+                  : null,
+              status: count > 0
+                  ? context.l10n.webview_minimizedCount(count)
+                  : null,
+              onTap: () =>
+                  WebViewPage.openBrowser(context, entry: BrowserEntry.profile),
+            );
+          },
+        ),
         _buildOptionTile(
-          icon: Symbols.language_rounded,
-          iconColor: context.appColors.blue,
-          title: context.l10n.profile_myBrowser,
+          icon: Symbols.download_rounded,
+          iconColor: context.appColors.teal,
+          title: context.l10n.webview_downloadEntry,
+          status: activeDownloads > 0
+              ? context.l10n.webview_downloadActiveCount(activeDownloads)
+              : null,
           onTap: () => Navigator.push(
             context,
-            InteractionPageRoute(builder: (_) => const MyBrowserPage()),
+            InteractionPageRoute(builder: (_) => const DownloadListPage()),
           ),
         ),
         _buildOptionTile(
@@ -1072,6 +1115,7 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
     Color? iconColor,
     required String title,
     String? subtitle,
+    String? status,
     required VoidCallback onTap,
   }) {
     final theme = Theme.of(context);
@@ -1116,6 +1160,21 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
                 ],
               ),
             ),
+            if (status != null)
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: Text(
+                    status,
+                    textAlign: TextAlign.end,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: context.emphasis.accent,
+                    ),
+                  ),
+                ),
+              ),
             Icon(
               Symbols.chevron_right_rounded,
               color: theme.colorScheme.outline.withValues(alpha: 0.4),
@@ -1308,12 +1367,6 @@ class _ProfileInfoSection extends ConsumerWidget {
     final username = ref.watch(
       currentUserProvider.select((value) => value.value?.username),
     );
-    final trustLevel = ref.watch(
-      currentUserProvider.select((value) => value.value?.trustLevel),
-    );
-    final status = ref.watch(
-      currentUserProvider.select((value) => value.value?.status),
-    );
     final isLoggedIn = ref.watch(
       currentUserProvider.select((value) => value.value != null),
     );
@@ -1491,23 +1544,6 @@ class _ProfileAvatarState extends State<_ProfileAvatar>
     );
 
     return _cachedAvatarWithFlair!;
-  }
-}
-
-String _getTrustLevelLabel(int level) {
-  switch (level) {
-    case 0:
-      return S.current.user_trustLevel0;
-    case 1:
-      return S.current.user_trustLevel1;
-    case 2:
-      return S.current.user_trustLevel2;
-    case 3:
-      return S.current.user_trustLevel3;
-    case 4:
-      return S.current.user_trustLevel4;
-    default:
-      return 'L$level';
   }
 }
 

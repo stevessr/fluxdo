@@ -1,12 +1,18 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_assets.dart';
+import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_icons.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_installer.dart';
+import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_manifest.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_network.dart';
 import 'package:fluxdo/modules/metaverse/plugin/metaverse_plugin_store.dart';
 import 'package:fluxdo/modules/metaverse/plugin/ui/metaverse_widget_library.dart';
+import 'package:fluxdo/services/storage/secret_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _FailingNetwork implements MetaversePluginNetwork {
   @override
@@ -116,15 +122,58 @@ void main() {
     expect(metaverseAssetNameOf('asset:Logo'), isNull);
   });
 
-  test('素材纳入代码版本摘要，写入后可按修订读回', () async {
-    final code = (ui: 'import fluxdo; widget Page = Gap();', script: '');
-    final assets = MetaversePluginAssetSet.parse({'art': base64.encode(_png())});
-    final withAssets = MetaversePluginStore.revisionOf(code, assets);
-    expect(withAssets, isNot(MetaversePluginStore.revisionOf(code)));
-    expect(
-      MetaversePluginStore.revisionOf(code, assets),
-      MetaversePluginStore.revisionOf(code, MetaversePluginAssetSet.fromJson(assets.toJson())),
+  test('读取旧磁盘修订并能固定读取同时携带素材和图标的新修订', () async {
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final root = await Directory.systemTemp.createTemp('metaverse-assets-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = MetaversePluginStore(
+      preferences: preferences,
+      secretStore: InMemorySecretStore(),
+      rootDirectory: () async => root,
     );
-    expect(assets, MetaversePluginAssetSet.fromJson(assets.toJson()));
+    final manifest = MetaversePluginManifest.parse(_manifest());
+    final dir = await Directory('${root.path}/${manifest.id}').create();
+    const code = (ui: 'import fluxdo; widget Page = Gap();', script: '');
+    final png = base64.encode(_png());
+    final assets = MetaversePluginAssetSet.parse({'zebra': png, 'art': png});
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<rect width="24" height="24" fill="currentColor"/></svg>';
+    final icons = MetaversePluginIconSet.parse({
+      'local:art': {'svg': svg, 'monochrome': true},
+    });
+
+    final revisions = <String>[];
+    for (final (hasAssets, hasIcons) in [(false, false), (true, false), (false, true)]) {
+      // 用合并前的磁盘格式生成文件和摘要，不依赖新版写入逻辑。
+      final encoded = jsonEncode({
+        'ui': code.ui,
+        'script': code.script,
+        if (hasAssets) 'assets': {'zebra': png, 'art': png},
+        if (hasIcons) 'icons': {
+          'local:art': {'svg': svg, 'monochrome': true},
+        },
+      });
+      final revision = sha256.convert(utf8.encode(encoded)).toString();
+      revisions.add(revision);
+      await File('${dir.path}/code-$revision.json').writeAsString(encoded);
+      final bundle = await store.readCodeBundle(manifest.id, revision: revision);
+      expect(bundle.code, code);
+      expect(bundle.assets, hasAssets ? assets : const MetaversePluginAssetSet.empty());
+      expect(bundle.icons, hasIcons ? icons : const MetaversePluginIconSet.empty());
+    }
+
+    await store.saveIndex([
+      InstalledMetaversePlugin(manifest: manifest, source: 'local', codeRevision: revisions[1]),
+    ]);
+    final revision = MetaversePluginStore.revisionOf(code, assets: assets, icons: icons);
+    expect(revisions, isNot(contains(revision)));
+    await store.writeCode(manifest.id, code, assets: assets, icons: icons);
+
+    final installed = await store.readCodeBundle(manifest.id);
+    expect(installed.assets, assets);
+    expect(installed.icons.isEmpty, isTrue);
+    final mixed = await store.readCodeBundle(manifest.id, revision: revision);
+    expect(mixed, (code: code, assets: assets, icons: icons));
   });
 }

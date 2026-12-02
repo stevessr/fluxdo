@@ -67,6 +67,7 @@ jobs:
         run: mkdir -p assets/certs assets/images/llm
       - name: Resolve Flutter packages and l10n
         run: |
+          dart tool/sync_ide_sdk.dart --quiet
           flutter pub get
           dart run tool/gen_l10n.dart
       - name: Analyze changed Dart code
@@ -121,6 +122,7 @@ jobs:
       - name: Prepare Flutter Android project
         run: |
           mkdir -p assets/certs assets/images/llm
+          dart tool/sync_ide_sdk.dart --quiet
           flutter pub get
           dart run tool/gen_l10n.dart
       # Android network_security_config.xml references @raw/proxy_ca.

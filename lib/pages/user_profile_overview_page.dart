@@ -1263,7 +1263,7 @@ class _UserProfilePageState extends ConsumerState<UserProfilePage>
           headerSliverBuilder: (context, innerBoxIsScrolled) => [
             _buildSliverAppBar(context, theme, currentUser),
           ],
-          body: TabBarView(
+          body: DirectionalTabBarView(
             controller: _tabController,
             children: _tabFilters.asMap().entries.map((entry) {
               final index = entry.key;
