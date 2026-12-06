@@ -1,7 +1,168 @@
 part of 'discourse_service.dart';
 
+/// Discourse AI chat channel summary (cumulative text).
+typedef ChatSummaryUpdate = ({
+  String summary,
+  String? algorithm,
+  bool empty,
+  bool done,
+});
+
 /// Chat 相关 API
 mixin _ChatMixin on _DiscourseServiceBase {
+  /// 官方 Discourse AI 聊天总结：POST + 用户级 MessageBus 增量。
+  /// [sinceHours] 与 [afterMessageId] 二选一。
+  Stream<ChatSummaryUpdate> watchChatSummary(
+    int channelId, {
+    int? sinceHours,
+    int? afterMessageId,
+  }) {
+    if (channelId <= 0 ||
+        (sinceHours == null) == (afterMessageId == null) ||
+        (sinceHours != null &&
+            !const [1, 3, 6, 12, 24, 72, 168].contains(sinceHours)) ||
+        (afterMessageId != null && afterMessageId <= 0)) {
+      throw ArgumentError('Invalid chat summary scope');
+    }
+
+    final bus = MessageBusService();
+    final channel = '/discourse-ai/summaries/chat-channel/$channelId';
+    final cancelToken = CancelToken();
+    late final StreamController<ChatSummaryUpdate> updates;
+    late final String requestId;
+    late final MessageBusCallback onMessage;
+    Timer? timer;
+    var subscribed = false;
+    var finished = false;
+
+    void cleanup() {
+      timer?.cancel();
+      if (subscribed) {
+        subscribed = false;
+        // MessageBus iterates its callback list synchronously. Defer removal
+        // so a final update cannot mutate that list during dispatch.
+        scheduleMicrotask(() => bus.unsubscribe(channel, onMessage));
+      }
+      if (!cancelToken.isCancelled) cancelToken.cancel();
+    }
+
+    void finish([Object? error, StackTrace? stackTrace]) {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (error != null) updates.addError(error, stackTrace);
+      unawaited(updates.close());
+    }
+
+    void resetTimeout() {
+      timer?.cancel();
+      timer = Timer(
+        const Duration(minutes: 2),
+        () => finish(TimeoutException('AI 总结等待超时')),
+      );
+    }
+
+    void emit(Map data, {bool immediate = false}) {
+      if (finished) return;
+      if (data['error'] == true) {
+        finish(StateError(data['message']?.toString() ?? 'AI 总结失败'));
+        return;
+      }
+      final done = immediate || data['done'] == true;
+      final summary = data['summary'];
+      if (summary is String) {
+        updates.add((
+          summary: summary,
+          algorithm: data['algorithm']?.toString(),
+          empty: data['empty'] == true,
+          done: done,
+        ));
+      } else if (done) {
+        finish(StateError('AI 总结响应缺少正文'));
+        return;
+      }
+      if (done) {
+        finish();
+      } else {
+        resetTimeout();
+      }
+    }
+
+    onMessage = (MessageBusMessage message) {
+      final data = message.data;
+      // 不能接收同频道其他面板/此前请求的旧分片。
+      if (data is Map && data['request_id'] == requestId) {
+        emit(data);
+      }
+    };
+
+    Future<void> start() async {
+      resetTimeout();
+      try {
+        final response = await _dio.post(
+          '/discourse-ai/summarization/channels/$channelId.json',
+          data: {
+            'stream': 'true',
+            'request_id': requestId,
+            if (sinceHours != null) 'since': sinceHours,
+            if (afterMessageId != null) 'after_message_id': afterMessageId,
+          },
+          options: Options(contentType: Headers.formUrlEncodedContentType),
+          cancelToken: cancelToken,
+        );
+        if (finished) return;
+        final data = response.data;
+        if (data is! Map) {
+          finish(StateError('无效的 AI 总结响应'));
+          return;
+        }
+        // 无目标消息及部分旧版服务端会直接返回最终结果。
+        if (data['empty'] == true || data['summary'] is String) {
+          emit(data, immediate: true);
+          return;
+        }
+        final cursor = data['message_bus_last_id'];
+        if (cursor is! int || data['request_id'] != requestId) {
+          finish(StateError('当前站点不支持此版本的 AI 总结流式协议'));
+          return;
+        }
+        // 服务端返回入队前的 cursor，可重放 POST 响应前已产生的分片。
+        subscribed = true;
+        bus.subscribe(channel, onMessage, lastMessageId: cursor);
+        resetTimeout();
+      } on DioException catch (error, stack) {
+        if (finished) return;
+        final status = error.response?.statusCode;
+        final data = error.response?.data;
+        final errors = data is Map ? data['errors'] : null;
+        final message = errors is List && errors.isNotEmpty
+            ? errors.join('\n')
+            : data is Map && data['message'] is String
+            ? data['message'] as String
+            : switch (status) {
+                403 => '当前账号没有 AI 总结权限',
+                404 => '当前频道或站点不支持 AI 总结',
+                429 => 'AI 总结请求过多，请稍后重试',
+                _ => 'AI 总结请求失败',
+              };
+        finish(StateError(message), stack);
+      } catch (error, stack) {
+        finish(error, stack);
+      }
+    }
+
+    updates = StreamController<ChatSummaryUpdate>(
+      onListen: () => unawaited(start()),
+      onCancel: () {
+        finished = true;
+        cleanup();
+      },
+    );
+    requestId =
+        '${DateTime.now().microsecondsSinceEpoch}-${identityHashCode(updates)}';
+    return updates.stream;
+  }
+
   /// 获取当前用户的 Chat 频道列表
   Future<Map<String, dynamic>> getChatChannels() async {
     final response = await _dio.get('/chat/api/me/channels');

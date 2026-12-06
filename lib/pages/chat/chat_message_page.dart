@@ -42,6 +42,7 @@ import '../../widgets/common/cached_image.dart';
 import '../../widgets/common/emoji_text.dart';
 import '../../widgets/chat/chat_thread_preview_card.dart';
 import '../../widgets/chat/chat_surface.dart';
+import '../../widgets/chat/chat_summary_panel.dart';
 import '../../widgets/common/error_view.dart';
 import '../../widgets/common/smart_avatar.dart';
 import '../../widgets/chat/online_status_avatar.dart';
@@ -84,6 +85,11 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
   bool _isSending = false;
   bool _isAtBottom = true;
   bool _initialLoadDone = false;
+  int? _summaryOwnerId;
+  int? _summaryChannelId;
+  int? _summaryLastVisitId;
+  int? _summaryVisitChannelId;
+  int? _summaryVisitOwnerId;
 
   // 上下文状态：回复/编辑/附件/mention
   ChatMessage? _replyToMessage;
@@ -1502,6 +1508,35 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
       chatChannelDetailProvider(widget.channelId),
     );
     final currentChannel = channelDetailAsync.value;
+    final preloadedUser = PreloadedDataService().currentUserSync;
+    final canSummarize = currentUser != null &&
+        preloadedUser?['id'] == currentUser.id &&
+        preloadedUser?['can_summarize_chat'] == true &&
+        PreloadedDataService().chatEnabled;
+    // Capture the initial read marker before this page advances read receipts.
+    // Do not use the live marker when the user opens the summary panel.
+    if (currentUser != null &&
+        (_summaryVisitChannelId != widget.channelId ||
+            _summaryVisitOwnerId != currentUser.id)) {
+      _summaryVisitChannelId = widget.channelId;
+      _summaryVisitOwnerId = currentUser.id;
+      final channels = ref.read(chatChannelsProvider).value;
+      final allChannels = [
+        ...?channels?.publicChannels,
+        ...?channels?.directMessageChannels,
+      ];
+      _summaryLastVisitId = null;
+      for (final channel in allChannels) {
+        if (channel.id == widget.channelId) {
+          _summaryLastVisitId = channel.lastReadMessageId;
+          break;
+        }
+      }
+      _summaryLastVisitId ??= currentChannel?.lastReadMessageId;
+    }
+    final showSummary = canSummarize &&
+        _summaryOwnerId == currentUser?.id &&
+        _summaryChannelId == widget.channelId;
     final isStaff = currentUser?.isStaff ?? false;
     final canEditChannel =
         currentChannel?.canEditChannel(isStaff: isStaff) ?? false;
@@ -1606,6 +1641,21 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
                   tooltip: '搜索对话',
                   onPressed: _enterSearchMode,
                 ),
+                if (canSummarize)
+                  IconButton(
+                    icon: Icon(
+                      Icons.auto_awesome,
+                      color: showSummary ? theme.colorScheme.primary : null,
+                    ),
+                    tooltip: '用 AI 总结',
+                    onPressed: () {
+                      FocusScope.of(context).unfocus();
+                      setState(() {
+                        _summaryOwnerId = showSummary ? null : currentUser?.id;
+                        _summaryChannelId = showSummary ? null : widget.channelId;
+                      });
+                    },
+                  ),
                 _buildChannelMoreMenu(
                   theme: theme,
                   channel: currentChannel,
@@ -1623,8 +1673,22 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
           if (_isSearchMode)
             Expanded(child: _buildSearchPanel(theme))
           else ...[
+            if (showSummary && !_isMultiSelectMode)
+              Expanded(
+                child: ChatSummaryPanel(
+                  key: ValueKey((widget.channelId, _summaryOwnerId)),
+                  loadSummary: ref.read(discourseServiceProvider).watchChatSummary,
+                  channelId: widget.channelId,
+                  lastVisitMessageId: _summaryLastVisitId,
+                  onClose: () => setState(() {
+                    _summaryOwnerId = null;
+                    _summaryChannelId = null;
+                  }),
+                ),
+              ),
             // 消息列表
             Expanded(
+              flex: 2,
               child: messagesAsync.when(
                 // 刷新时保留旧列表，避免发送/重载把消息区刷成空白转圈
                 skipLoadingOnReload: true,
