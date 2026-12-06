@@ -38,8 +38,10 @@ mixin _ChatMixin on _DiscourseServiceBase {
     void cleanup() {
       timer?.cancel();
       if (subscribed) {
-        bus.unsubscribe(channel, onMessage);
         subscribed = false;
+        // MessageBus iterates its callback list synchronously. Defer removal
+        // so a final update cannot mutate that list during dispatch.
+        scheduleMicrotask(() => bus.unsubscribe(channel, onMessage));
       }
       if (!cancelToken.isCancelled) cancelToken.cancel();
     }
