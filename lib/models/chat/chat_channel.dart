@@ -66,6 +66,28 @@ class ChatChannel {
     this.status,
   });
 
+  /// 未知活动时间始终排在有真实时间的频道之后。
+  static int compareActivityAvailability(ChatChannel a, ChatChannel b) {
+    if (a.lastMessageSentAt == null && b.lastMessageSentAt != null) return 1;
+    if (a.lastMessageSentAt != null && b.lastMessageSentAt == null) return -1;
+    return 0;
+  }
+
+  /// 按真实活动时间倒序；同时间或均未知由调用方决定次级顺序。
+  static int compareRecentActivity(ChatChannel a, ChatChannel b) {
+    final availability = compareActivityAvailability(a, b);
+    if (availability != 0) return availability;
+    final aTime = a.lastMessageSentAt;
+    final bTime = b.lastMessageSentAt;
+    if (aTime == null || bTime == null) return 0;
+    return bTime.compareTo(aTime);
+  }
+
+  /// 频道列表缺少服务端时间时显示占位符，而不是推断当前时间。
+  String get activityTimeLabel => lastMessageSentAt == null
+      ? '-'
+      : TimeUtils.formatRelativeTime(lastMessageSentAt);
+
   /// 是否开放（可正常发言/加入）
   bool get isOpen => (status ?? 'open') == 'open';
 
