@@ -1677,7 +1677,7 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
               Expanded(
                 child: ChatSummaryPanel(
                   key: ValueKey((widget.channelId, _summaryOwnerId)),
-                  service: ref.read(discourseServiceProvider),
+                  loadSummary: ref.read(discourseServiceProvider).watchChatSummary,
                   channelId: widget.channelId,
                   lastVisitMessageId: _summaryLastVisitId,
                   onClose: () => setState(() {
