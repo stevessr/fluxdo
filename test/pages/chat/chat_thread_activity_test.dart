@@ -38,6 +38,45 @@ void main() {
     expect(ChatChannel.fromJson({'id': 2, 'last_message': {'id': 3}}).lastMessageSentAt, isNull);
   });
 
+  test('missing channel activity displays dash and sorts below known dates', () {
+    final missing = [
+      ChatChannel.fromJson({'id': 1}),
+      ChatChannel.fromJson({'id': 2, 'last_message': {'id': 100}}),
+      ChatChannel.fromJson({
+        'id': 3,
+        'last_message_sent_at': '',
+        'last_message': {'id': 101, 'created_at': 'invalid'},
+        'unread_mentions': 9,
+      }),
+      ChatChannel.fromJson({
+        'id': 4,
+        'last_message_sent_at': null,
+        'last_message': {'id': 102, 'created_at': null},
+      }),
+    ];
+    final older = ChatChannel.fromJson({
+      'id': 5,
+      'last_message_sent_at': '2026-01-01T00:00:00Z',
+    });
+    final newer = ChatChannel.fromJson({
+      'id': 6,
+      'last_message': {'id': 103, 'created_at': '2026-11-24T00:00:00Z'},
+    });
+    for (final channel in missing) {
+      expect(channel.lastMessageSentAt, isNull);
+      expect(channel.activityTimeLabel, '-');
+      expect(ChatChannel.compareActivityAvailability(channel, older), 1);
+      expect(ChatChannel.compareActivityAvailability(older, channel), -1);
+      expect(ChatChannel.compareRecentActivity(channel, older), 1);
+    }
+    expect(ChatChannel.compareActivityAvailability(older, newer), 0);
+    expect(ChatChannel.compareRecentActivity(missing.first, missing.last), 0);
+    final items = [missing.first, older, ...missing.skip(1), newer]
+      ..sort(ChatChannel.compareRecentActivity);
+    expect(items.take(2).map((item) => item.id), [6, 5]);
+    expect(items.skip(2).map((item) => item.id), unorderedEquals([1, 2, 3, 4]));
+  });
+
   testWidgets('thread card keeps reply count visible on narrow screens', (tester) async {
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: Center(
       child: SizedBox(width: 240, child: ChatThreadListItem(
@@ -49,6 +88,7 @@ void main() {
     ))));
     expect(tester.takeException(), isNull);
     expect(find.text('7 个回复'), findsOneWidget);
+    expect(find.text('-'), findsOneWidget);
   });
 
   test('cooked emoji previews retain shortcode and decode entities', () {

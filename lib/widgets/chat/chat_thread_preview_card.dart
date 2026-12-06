@@ -127,7 +127,7 @@ class ChatThreadReplyCard extends StatelessWidget {
     final name = user?.username;
     final time = thread.lastActivityAt;
     final dateLabel = time == null
-        ? null
+        ? '-'
         : DateUtils.isSameDay(time, DateTime.now())
             ? MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time))
             : TimeUtils.formatSmartDate(time);
@@ -169,16 +169,17 @@ class ChatThreadReplyCard extends StatelessWidget {
                                 fontWeight: FontWeight.w600,
                               )),
                           ),
-                        if (dateLabel != null) ...[
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(dateLabel,
-                              maxLines: 1, overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              )),
+                        if (name != null) const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            dateLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
                           ),
-                        ],
+                        ),
                       ],
                     ),
                     if (excerpt.isNotEmpty) ...[

@@ -9,7 +9,6 @@ import '../../models/chat/chat_models.dart';
 import '../../providers/chat_providers.dart';
 import '../../providers/core_providers.dart';
 import '../../providers/theme_provider.dart';
-import '../../utils/time_utils.dart';
 import '../../utils/url_helper.dart';
 import '../../widgets/chat/chat_conversation_tabs.dart';
 import '../../widgets/chat/chat_thread_preview_card.dart';
@@ -184,6 +183,8 @@ class _ChatPageState extends ConsumerState<ChatPage>
     };
 
     channels.sort((a, b) {
+      final availability = ChatChannel.compareActivityAvailability(a, b);
+      if (availability != 0) return availability;
       switch (_channelSort) {
         case _ChatChannelSort.alphabetical:
           return _compareAlphabetically(a, b);
@@ -209,15 +210,7 @@ class _ChatPageState extends ConsumerState<ChatPage>
   }
 
   int? _compareRecentActivity(ChatChannel a, ChatChannel b) {
-    final aTime = a.lastMessageSentAt?.millisecondsSinceEpoch;
-    final bTime = b.lastMessageSentAt?.millisecondsSinceEpoch;
-
-    if ((aTime != null) != (bTime != null)) {
-      return aTime != null ? -1 : 1;
-    }
-    if (aTime == null || bTime == null) return null;
-
-    final comparison = bTime.compareTo(aTime);
+    final comparison = ChatChannel.compareRecentActivity(a, b);
     return comparison == 0 ? null : comparison;
   }
 
@@ -1160,17 +1153,16 @@ class ChatChannelTile extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.end,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (channel.lastMessageSentAt != null)
-            Text(
-              TimeUtils.formatRelativeTime(channel.lastMessageSentAt),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: hasUnread
-                    ? context.emphasis.selected
-                    : theme.colorScheme.onSurfaceVariant,
-                fontSize: 11,
-                fontWeight: hasUnread ? FontWeight.w600 : FontWeight.w400,
-              ),
+          Text(
+            channel.activityTimeLabel,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: hasUnread
+                  ? context.emphasis.selected
+                  : theme.colorScheme.onSurfaceVariant,
+              fontSize: 11,
+              fontWeight: hasUnread ? FontWeight.w600 : FontWeight.w400,
             ),
+          ),
           if (hasUnread) ...[
             const SizedBox(height: 4),
             Container(
