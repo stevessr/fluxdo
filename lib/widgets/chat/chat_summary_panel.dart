@@ -11,13 +11,17 @@ import '../../utils/fluxdo_render_callbacks.dart';
 class ChatSummaryPanel extends StatefulWidget {
   const ChatSummaryPanel({
     super.key,
-    required this.service,
+    required this.loadSummary,
     required this.channelId,
     required this.onClose,
     this.lastVisitMessageId,
   });
 
-  final DiscourseService service;
+  final Stream<ChatSummaryUpdate> Function(
+    int channelId, {
+    int? sinceHours,
+    int? afterMessageId,
+  }) loadSummary;
   final int channelId;
   final VoidCallback onClose;
   final int? lastVisitMessageId;
@@ -75,8 +79,8 @@ class _ChatSummaryPanelState extends State<ChatSummaryPanel> {
     });
     if (cached != null) return;
 
-    _subscription = widget.service
-        .watchChatSummary(
+    _subscription = widget
+        .loadSummary(
           widget.channelId,
           sinceHours: scope == 0 ? null : scope,
           afterMessageId: scope == 0 ? widget.lastVisitMessageId : null,
@@ -190,7 +194,7 @@ class _ChatSummaryPanelState extends State<ChatSummaryPanel> {
                         heroTagNamespace: 'chat_summary_${widget.channelId}',
                       ).render(
                         cookedHtml: md.markdownToHtml(
-                          result.summary.replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+                          result.summary.replaceAll('<', '&lt;'),
                           extensionSet: md.ExtensionSet.gitHubFlavored,
                         ),
                         baseTextStyle: theme.textTheme.bodyMedium,
