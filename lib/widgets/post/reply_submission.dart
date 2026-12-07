@@ -17,6 +17,7 @@ import '../../services/network/exceptions/api_exception.dart';
 import '../../services/local_notification_service.dart' show navigatorKey;
 import '../../services/toast_service.dart';
 import '../markdown_editor/composer_draft_status.dart';
+import '../markdown_editor/composer_moderation_reminder.dart';
 
 /// 一次回复发送的结果
 @immutable
@@ -55,7 +56,7 @@ abstract final class ReplySubmission {
     );
   }
 
-  /// 发送前置检查：最小字数 → 站点插件发送前确认（对齐 Discourse
+  /// 发送前置检查：最小字数 → 本地审核提醒 → 站点插件发送前确认（对齐 Discourse
   /// `composerBeforeSave`，如回复扣积分的确认框）→ 草稿冲突确认。
   /// 任一不通过返回 false（提示已由本方法给出）。
   static Future<bool> preflight({
@@ -88,6 +89,13 @@ abstract final class ReplySubmission {
     }
 
     // 放在校验之后：用户取消确认时不进入发送态
+    if (!context.mounted) return false;
+    if (!isEditing &&
+        !isPrivateMessage &&
+        !isPrivateMessageContext &&
+        !await confirmComposerModerationReminder(context, content: content)) {
+      return false;
+    }
     if (!context.mounted) return false;
     final pluginAllowed = await PluginRegistry.runBeforeReplySubmit(
       ReplySubmitContext(

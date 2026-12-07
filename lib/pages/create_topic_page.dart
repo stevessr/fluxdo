@@ -1,5 +1,6 @@
 import 'package:common_ui/common_ui.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_submission_snapshot.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_moderation_reminder.dart';
 
 import '../widgets/markdown_editor/uploads/upload_task_labels.dart';
 
@@ -1028,6 +1029,14 @@ class _CreateTopicPageState extends ConsumerState<CreateTopicPage> {
       if (confirm != true) return;
     }
 
+    if (!mounted || _closePending || _allowClose) return;
+    if (!await confirmComposerModerationReminder(
+      context,
+      title: _titleController.text,
+      content: contentText,
+    )) {
+      return;
+    }
     if (!mounted || _closePending || _allowClose) return;
     if (_draftController.hasConflict &&
         !await confirmComposerDraftOverwrite(
