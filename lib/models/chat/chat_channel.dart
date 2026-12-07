@@ -102,7 +102,7 @@ class ChatChannel {
 
   /// 是否可加入（对齐 Discourse chat-channel.js isJoinable）
   /// open 且非 archived；closed / read_only / archived 均不可新加入
-  bool get isJoinable => isOpen && !isArchived && !isClosed && !isReadOnly;
+  bool get isJoinable => isOpen;
 
   /// 当前用户是否已关注/加入（membership.following == true）
   bool get isJoined => following;
@@ -177,13 +177,7 @@ class ChatChannel {
   }
 
   /// 用于 EmojiText 渲染的 :name: 形式
-  String? get emojiShortcode {
-    final name = normalizeEmojiShortcode(emoji);
-    if (name == null) return null;
-    // 已是 Unicode 字符时直接返回，不包冒号
-    if (!looksLikeEmojiShortcodeName(name)) return name;
-    return ':$name:';
-  }
+  String? get emojiShortcode => toEmojiTextCode(emoji);
 
   /// 是否为 Discourse 风格 emoji 短码名（可包进 :name:）
   static bool looksLikeEmojiShortcodeName(String value) {
@@ -204,15 +198,11 @@ class ChatChannel {
   /// 对齐 Discourse AddUsersToChannel / channel-info-members：
   /// 仅 DirectMessage，且为群组 DM，或尚无消息（可扩展为群聊）的 1:1 DM。
   bool get canAddMembers {
-    final isDm =
-        chatableType == 'DirectMessage' ||
-        chatableType == 'DirectMessageChannel';
-    if (!isDm) return false;
-    if (userCanAddMembers == true) return true;
-    // 群组 DM 可继续加人；尚无 lastMessage 的 DM 也可加人并升级为群聊
-    if (isGroupDm) return true;
-    if (lastMessage == null && lastMessageSentAt == null) return true;
-    return false;
+    // 群组 DM 可继续加人；尚无消息的 DM 也可加人并升级为群聊。
+    return isDirectMessage &&
+        (userCanAddMembers == true ||
+            isGroupDm ||
+            (lastMessage == null && lastMessageSentAt == null));
   }
 
   bool? _metaBool(String key) {
@@ -246,10 +236,7 @@ class ChatChannel {
   /// 过滤掉当前用户和系统用户（system）。系统用户在群聊中会被 Discourse
   /// 塞进 members，但官方渲染标题时明确排除它，避免把群聊显示成 "system"。
   ChatUser? getDmTargetUser(int? currentUserId) {
-    if (chatableType != 'DirectMessage' &&
-        chatableType != 'DirectMessageChannel') {
-      return null;
-    }
+    if (!isDirectMessage) return null;
     // 1. 从 dmUsers 中寻找非当前用户且非系统用户
     if (dmUsers != null && dmUsers!.isNotEmpty) {
       for (final u in dmUsers!) {
@@ -285,10 +272,7 @@ class ChatChannel {
     final existingHours = retentionHours;
     if (existingHours != null && existingHours > 0) return '$existingHours 小时';
 
-    final isDm =
-        chatableType == 'DirectMessage' ||
-        chatableType == 'DirectMessageChannel';
-    final days = isDm ? dmRetentionDays : channelRetentionDays;
+    final days = isDirectMessage ? dmRetentionDays : channelRetentionDays;
     if (days != null && days > 0) return '$days 天';
     return '永久保留';
   }
