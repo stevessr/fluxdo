@@ -161,7 +161,7 @@ void main() {
     main.release();
     await first.timeout(const Duration(seconds: 1));
     expect(order, ['second', 'first']);
-    for (var i = 0; i < 8; i++) {
+    for (var i = 0; i < 7; i++) {
       main.release();
     }
   });
