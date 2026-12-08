@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:common_ui/common_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:markdown/markdown.dart' as md;
 
@@ -130,7 +131,7 @@ class _ChatSummaryPanelState extends State<ChatSummaryPanel> {
           children: [
             Row(
               children: [
-                Icon(Icons.auto_awesome, color: theme.colorScheme.primary),
+                Icon(Icons.auto_awesome, color: context.emphasis.accent),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text('AI 总结', style: theme.textTheme.titleMedium),
@@ -188,7 +189,9 @@ class _ChatSummaryPanelState extends State<ChatSummaryPanel> {
                     ] else if (result == null)
                       const Text('正在生成 AI 总结…')
                     else if (result.empty)
-                      Text(result.summary.isEmpty ? '此时间范围内没有消息' : result.summary)
+                      Text(
+                        result.summary.isEmpty ? '此时间范围内没有消息' : result.summary,
+                      )
                     else ...[
                       FluxdoRenderCallbacks.generic(
                         heroTagNamespace: 'chat_summary_${widget.channelId}',
