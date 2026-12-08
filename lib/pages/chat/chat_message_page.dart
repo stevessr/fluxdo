@@ -1509,7 +1509,8 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
     );
     final currentChannel = channelDetailAsync.value;
     final preloadedUser = PreloadedDataService().currentUserSync;
-    final canSummarize = currentUser != null &&
+    final canSummarize =
+        currentUser != null &&
         preloadedUser?['id'] == currentUser.id &&
         preloadedUser?['can_summarize_chat'] == true &&
         PreloadedDataService().chatEnabled;
@@ -1534,8 +1535,9 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
       }
       _summaryLastVisitId ??= currentChannel?.lastReadMessageId;
     }
-    final showSummary = canSummarize &&
-        _summaryOwnerId == currentUser?.id &&
+    final showSummary =
+        canSummarize &&
+        _summaryOwnerId == currentUser.id &&
         _summaryChannelId == widget.channelId;
     final isStaff = currentUser?.isStaff ?? false;
     final canEditChannel =
@@ -1645,14 +1647,16 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
                   IconButton(
                     icon: Icon(
                       Icons.auto_awesome,
-                      color: showSummary ? theme.colorScheme.primary : null,
+                      color: showSummary ? context.emphasis.selected : null,
                     ),
                     tooltip: '用 AI 总结',
                     onPressed: () {
                       FocusScope.of(context).unfocus();
                       setState(() {
-                        _summaryOwnerId = showSummary ? null : currentUser?.id;
-                        _summaryChannelId = showSummary ? null : widget.channelId;
+                        _summaryOwnerId = showSummary ? null : currentUser.id;
+                        _summaryChannelId = showSummary
+                            ? null
+                            : widget.channelId;
                       });
                     },
                   ),
@@ -1677,7 +1681,9 @@ class _ChatMessagePageState extends ConsumerState<ChatMessagePage> {
               Expanded(
                 child: ChatSummaryPanel(
                   key: ValueKey((widget.channelId, _summaryOwnerId)),
-                  loadSummary: ref.read(discourseServiceProvider).watchChatSummary,
+                  loadSummary: ref
+                      .read(discourseServiceProvider)
+                      .watchChatSummary,
                   channelId: widget.channelId,
                   lastVisitMessageId: _summaryLastVisitId,
                   onClose: () => setState(() {

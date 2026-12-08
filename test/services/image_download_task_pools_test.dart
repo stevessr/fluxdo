@@ -68,9 +68,12 @@ void main() {
     main.release();
 
     cdn.release();
+    await Future<void>.delayed(Duration.zero);
+    expect(cdnPendingStarted, isFalse);
+    cdn.release();
     await pending.timeout(const Duration(seconds: 1));
     expect(cdnPendingStarted, isTrue);
-    for (var i = 0; i < 6; i++) {
+    for (var i = 0; i < 5; i++) {
       cdn.release();
     }
   });
@@ -95,9 +98,12 @@ void main() {
     cdn.release();
 
     main.release();
+    await Future<void>.delayed(Duration.zero);
+    expect(mainPendingStarted, isFalse);
+    main.release();
     await pending.timeout(const Duration(seconds: 1));
     expect(mainPendingStarted, isTrue);
-    for (var i = 0; i < 8; i++) {
+    for (var i = 0; i < 7; i++) {
       main.release();
     }
   });
@@ -149,6 +155,9 @@ void main() {
     await second.timeout(const Duration(seconds: 1));
     expect(order, ['second']);
 
+    main.release();
+    await Future<void>.delayed(Duration.zero);
+    expect(order, ['second']);
     main.release();
     await first.timeout(const Duration(seconds: 1));
     expect(order, ['second', 'first']);

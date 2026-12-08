@@ -19,7 +19,11 @@ if(process.env.FLUXDO_PLUGIN_TOOLS){
 }
 const host=JSON.parse(execFileSync(process.env.FLUXDO_DART || (process.platform==='win32'?'dart.exe':'dart'),
  [fileURLToPath(new URL('tool/plugin_tools/export_api.dart',root))],{encoding:'utf8',windowsHide:true}));
-assert.deepEqual(host.features,[...contract.features].sort());
+// This fork supports resource manifests ahead of the pinned upstream SDK.
+// Keep exact parity for all upstream features and explicitly track the local extension.
+const hostExtensions=['resourcePlugins'];
+assert.deepEqual(host.features,[...new Set([...contract.features,...hostExtensions])].sort(),
+ 'Host features must match the pinned SDK plus explicitly supported fork extensions');
 // tsc 负责语法和类型检查；此处只提取 Api 的成员层级，与实际 JS 导出核对。
 const declarations=dts.replace(/\/\*[\s\S]*?\*\//g,'');
 const declaredFeatures=[.../type Feature\s*=([^;]+);/.exec(declarations)[1].matchAll(/'([^']+)'/g)].map(m=>m[1]).sort();
