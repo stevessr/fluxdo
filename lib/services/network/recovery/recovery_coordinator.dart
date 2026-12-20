@@ -1,8 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
+import '../adapters/adapter_log_metadata.dart';
+import '../adapters/webview_http_adapter.dart';
+import '../cookie/app_cookie_manager.dart';
+import '../webview/webview_adapter_settings_service.dart';
+import '../core/net_core_transport_error.dart';
 import '../flux_request_spec.dart';
 import 'recovery_policy.dart';
 
@@ -243,7 +249,13 @@ class RecoveryCoordinator extends Interceptor {
   }) async {
     final previousOptions =
         previous.error?.requestOptions ?? previous.response!.requestOptions;
-    final options = _nextAttempt(previousOptions, requestExtra);
+    final recoveryHint = _connectionRecoveryHint(previous);
+    final options = _nextAttempt(
+      previousOptions,
+      requestExtra: requestExtra,
+      preferFreshConnection: recoveryHint.preferFreshConnection,
+      avoidConnectionId: recoveryHint.avoidConnectionId,
+    );
     try {
       final response = await dio.fetch<dynamic>(options);
       return AttemptOutcome.success(
@@ -255,18 +267,76 @@ class RecoveryCoordinator extends Interceptor {
     }
   }
 
+  /// 根据上一轮失败类型决定下一次重放的连接策略：
+  /// - 单条 HTTP/2 流被重置且核心判定连接仍健康（如 `RST_STREAM(CANCEL)`）：继续复用当前连接，不触发整条连接替换；
+  /// - 带具体 `connectionId` 的超时/连接故障：只避开该失败连接，若其他请求已换好新连接则直接复用；
+  /// - 缺少 `connectionId` 的超时/连接故障：回退到强制建新连接。
+  static ({bool preferFreshConnection, int? avoidConnectionId})
+  _connectionRecoveryHint(AttemptOutcome previous) {
+    final err = previous.error;
+    if (err == null) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final transport = err.error is NetCoreTransportError
+        ? err.error! as NetCoreTransportError
+        : null;
+    if (transport?.isHealthyStreamOnlyReset == true) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final isTransportFailure = switch (err.type) {
+      DioExceptionType.receiveTimeout ||
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.connectionError => true,
+      DioExceptionType.unknown => err.error is SocketException,
+      _ => false,
+    };
+    if (!isTransportFailure) {
+      return (preferFreshConnection: false, avoidConnectionId: null);
+    }
+    final connectionId =
+        transport?.connectionId ?? err.requestOptions.spec.attemptConnectionId;
+    if (connectionId != null && connectionId > 0) {
+      return (preferFreshConnection: false, avoidConnectionId: connectionId);
+    }
+    return (preferFreshConnection: true, avoidConnectionId: null);
+  }
+
   /// 为下一次尝试重建请求选项。
   ///
   /// 关键点:清掉残留的 Cookie 头。重放走 dio.fetch 会重跑 AppCookieManager,
   /// 但若旧头还在,某些路径下会继续发送过期值(自愈/CF 重放都曾各自处理
   /// 这件事,现在只此一处)。
   RequestOptions _nextAttempt(
-    RequestOptions previous,
-    Map<String, dynamic> requestExtra,
-  ) {
+    RequestOptions previous, {
+    Map<String, dynamic> requestExtra = const <String, dynamic>{},
+    required bool preferFreshConnection,
+    int? avoidConnectionId,
+  }) {
+    // 注意保留 authBackSyncPendingExtraKey：只要同一次逻辑请求在任一跳已向
+    // WebView 派发登录态首页（浏览器可能已轮换 _t），后续重放失败或超时仍不得
+    // 回退原生栈携带 Jar 旧凭据降级为匿名页。
     final extra = Map<String, dynamic>.from(previous.extra)
       ..[_managedKey] = true
+      ..remove(FluxRequestKeys.attemptConnectionId)
+      ..remove(networkAdapterLogExtraKey)
+      ..remove(WebViewHttpAdapter.decodedPreloadedExtraKey)
+      ..remove(
+        WebViewAdapterSettingsService.bindSessionFallbackOnDispatchExtraKey,
+      )
+      ..remove(WebViewAdapterSettingsService.sessionFallbackGenerationExtraKey)
       ..addAll(requestExtra);
+    AppCookieManager.clearWebViewAdapterMark(extra);
+    if (preferFreshConnection) {
+      extra[FluxRequestKeys.preferFreshConnection] = true;
+    } else {
+      extra.remove(FluxRequestKeys.preferFreshConnection);
+    }
+    if (avoidConnectionId != null) {
+      extra[FluxRequestKeys.avoidConnectionId] = avoidConnectionId;
+    } else {
+      extra.remove(FluxRequestKeys.avoidConnectionId);
+    }
     final headers = Map<String, dynamic>.from(previous.headers)
       ..remove('cookie')
       ..remove('Cookie');

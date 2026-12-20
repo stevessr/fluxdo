@@ -42,51 +42,64 @@ extension _UserActions on _TopicDetailPageState {
     }
   }
 
-  /// 回复入口汇合点(带 [initialContent] 时作为引用插入):手机 / 中屏走
-  /// 底栏快捷回复,宽屏阅读栏形态走停靠编辑器;[forceFullEditor] 时打开
-  /// 完整编辑器弹层。
+  /// 引用插入正在写的回复，普通预填（提及、Boost、待审原文等）尊重指定的回复对象。
   Future<void> _handleReply(
     Post? replyToPost, {
     String? initialContent,
+    String? quote,
     bool forceFullEditor = false,
-    bool initialContentIsComplete = false,
+    ReplyEditorHandoff? handoff,
     Rect? morphFrom,
     double morphFromRadius = 0,
     Color? morphFromColor,
     VoidCallback? onHandoffComplete,
     ui.Image? morphFromSnapshot,
     VoidCallback? onHandoffStart,
-
-    /// 快捷回复交出的草稿保存落定后完成：编辑器的草稿核对先等它
-    Future<void>? draftReleased,
   }) async {
-    if (!forceFullEditor && _quickReplyEnabled) {
-      // 快捷回复已打开时一律在其中继续(引用插入其中,需要时手动展开)
-      if (_replySession.active ||
-          !await _prefersFullEditor(
-            target: replyToPost,
-            quote: initialContent,
-          )) {
-        if (initialContent != null) {
-          await _replySession.insertQuote(initialContent, target: replyToPost);
+    assert(quote == null || initialContent == null);
+    if (quote != null && replyToPost?.postNumber == 1) replyToPost = null;
+    if (handoff == null && _dockedComposerEnabled) {
+      await _dockedComposer.open(
+        target: replyToPost,
+        quote: quote,
+        initialContent: initialContent,
+      );
+      return;
+    }
+    if (handoff == null && _quickReplyEnabled) {
+      // 页面重开后可能只有本地草稿摘要，引用应接着底栏显示的那一份写。
+      if (quote != null && _replyDraftPreview.value != null) {
+        replyToPost = _replySession.target;
+      }
+      final full =
+          forceFullEditor ||
+          (!_replySession.active &&
+              await _prefersFullEditor(target: replyToPost, quote: quote));
+      if (!mounted) return;
+      if (!full || (!forceFullEditor && _replySession.active)) {
+        if (quote != null) {
+          await _replySession.insertQuote(quote, target: replyToPost);
         } else {
-          await _replySession.open(target: replyToPost);
+          await _replySession.open(
+            target: replyToPost,
+            initialContent: initialContent,
+          );
         }
         return;
       }
-      if (!mounted) return;
       // 直接打开完整编辑器:从底栏回复胶囊长出;草稿在后台交接,不等保存
-      draftReleased ??= _replySession.releaseForFullEditor();
-      final source = _replyEntryMorphSource();
+      handoff = await _replySession.releaseForFullEditor(
+        target: replyToPost,
+        quote: quote,
+        initialContent: initialContent,
+      );
+      if (!mounted || handoff == null) return;
+      final source = forceFullEditor ? null : _replyEntryMorphSource();
       morphFrom ??= source?.rect;
       if (source != null) {
         morphFromRadius = source.radius;
         morphFromColor ??= source.color;
       }
-    }
-    if (!forceFullEditor && _dockedComposerEnabled) {
-      await _dockedComposer.open(target: replyToPost, quote: initialContent);
-      return;
     }
     final params = _params;
     final notifier = ref.read(topicDetailProvider(params).notifier);
@@ -101,20 +114,15 @@ extension _UserActions on _TopicDetailPageState {
     }
     final wasAtBottom = !notifier.hasMoreAfter;
 
-    // 预加载草稿：在点击回复时就发起请求，利用 BottomSheet 动画时间并行加载
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: replyToPost?.postNumber,
-    );
-    final preloadedDraftFuture = _preloadDraftAfter(draftReleased, draftKey);
-
     final newPost = await showReplySheet(
       context: context,
       topicId: widget.topicId,
       categoryId: detail?.categoryId,
-      replyToPost: replyToPost,
-      initialContent: initialContent,
-      initialContentIsComplete: initialContentIsComplete,
+      replyToPost: handoff == null ? replyToPost : handoff.target,
+      initialContent: handoff == null
+          ? quote ?? initialContent
+          : handoff.content,
+      initialContentIsComplete: handoff?.complete ?? false,
       morphFrom: morphFrom,
       morphFromRadius: morphFromRadius,
       morphFromColor: morphFromColor,
@@ -123,63 +131,24 @@ extension _UserActions on _TopicDetailPageState {
       morphFromSnapshot: morphFromSnapshot,
       onHandoffStart: onHandoffStart,
       topicTitle: detail?.title,
-      // 公开话题的「转为私信」预选被回复楼层作者；私信话题则沿用原
-      // 收件人/群组但排除当前用户，避免把自己加入新私信收件人列表。
-      privateMessageRecipients: detail == null
-          ? const <String>[]
-          : <String>{
-              if (detail.isPrivateMessage) ...[
-                ...detail.allowedUsers
-                    .where(
-                      (user) =>
-                          user.username !=
-                          ref.read(currentUserProvider).value?.username,
-                    )
-                    .map((user) => user.username),
-                ...detail.allowedGroups.map((group) => group.name),
-              ] else if (replyToPost != null &&
-                  replyToPost.username !=
-                      ref.read(currentUserProvider).value?.username)
-                replyToPost.username,
-            }.toList(growable: false),
-      preloadedDraftFuture: preloadedDraftFuture,
+      draftReleased: handoff?.released,
+      onDraftClosed: handoff == null ? null : _onReplyDraftClosed,
       isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
       isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
       // 回复被送审:即时挂进帖子流底部的待审块(官方同款行为)
       onEnqueued: (pending) => ref
           .read(topicDetailProvider(params).notifier)
           .addPendingPost(pending),
-      shortcutSurface: const ShortcutSurfaceConfig(
+      shortcutSurface: ShortcutSurfaceConfig(
         id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.replyTopic,
+        triggerAction: quote != null
+            ? ShortcutAction.quotePost
+            : ShortcutAction.replyTopic,
         repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
       ),
     );
 
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-
-      if (addedToView) {
-        // 回复面板关闭后键盘收起动画约 700ms，期间 viewport 高度持续增大、
-        // maxScrollExtent 持续减小。若此时滚动，位置很快会超出 maxScrollExtent，
-        // BouncingScrollPhysics 触发弹回，表现为底部弹跳。
-        // 等待键盘完全收起（viewInsets.bottom == 0）后再滚动。
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => _scrollToPost(newPost.postNumber),
-          );
-        }
-      }
-    }
+    if (newPost != null && mounted) _afterReplyPosted(newPost, wasAtBottom);
   }
 
   /// 等待键盘完全收起后再滚动到指定帖子
@@ -581,6 +550,10 @@ extension _UserActions on _TopicDetailPageState {
     if (_isBookmarking) return;
     _isBookmarking = true;
     HapticFeedback.lightImpact();
+    // 在发起论坛书签请求前固定原账号上下文，避免请求期间切号误触发新账号自动同步
+    final bookmarkAccountContext = NotionBookmarkAutoSync.captureAccountContext(
+      ref,
+    );
 
     final int newBookmarkId;
     try {
@@ -594,7 +567,7 @@ extension _UserActions on _TopicDetailPageState {
         traceId: resolvedTraceId,
         source: source,
         message: '详情页新建书签失败',
-        topicId: widget.topicId,
+        topicId: detail.id,
         error: e,
       );
       return;
@@ -605,17 +578,29 @@ extension _UserActions on _TopicDetailPageState {
         traceId: resolvedTraceId,
         source: source,
         message: '详情页新建书签抛出异常',
-        topicId: widget.topicId,
+        topicId: detail.id,
         error: e,
         stackTrace: s,
       );
-      AppErrorHandler.handleUnexpected(e, s);
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
+        AppErrorHandler.handleUnexpected(e, s);
+      }
       return;
     } finally {
       _isBookmarking = false;
     }
 
-    if (!mounted) return;
+    if (!mounted ||
+        !NotionBookmarkAutoSync.isAccountContextValid(
+          ref,
+          bookmarkAccountContext,
+        )) {
+      return;
+    }
 
     // 触发云端书签跟随同步（若用户开启）：复用当前内存中的 detail，避免重复拉详情
     unawaited(
@@ -623,6 +608,7 @@ extension _UserActions on _TopicDetailPageState {
         ref: ref,
         topicId: widget.topicId,
         detail: detail,
+        accountContext: bookmarkAccountContext,
       ),
     );
 
@@ -718,44 +704,25 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   void _handleReadLater() {
-    final notifier = ref.read(readLaterProvider.notifier);
-    final detail = ref.read(topicDetailProvider(_params)).value;
+    toggleReadLater(ref, widget.topicId, _buildReadLaterItem);
+  }
 
-    if (notifier.contains(widget.topicId)) {
-      // 已在列表中 → 移除
-      notifier.remove(widget.topicId);
-      ToastService.showSuccess(
-        S.current.topicDetail_removeFromReadLaterSuccess,
-      );
-    } else {
-      // 不在列表中 → 添加
-      // 摘录取当前阅读楼层的正文,不在已加载窗口内则退回首楼
-      final viewportPostNumber = _resolvedViewportPostNumber;
-      final posts = detail?.postStream.posts;
-      final anchorPost = posts == null || posts.isEmpty
+  ReadLaterItem _buildReadLaterItem() {
+    final detail = ref.read(topicDetailProvider(_params)).value;
+    final posts = detail?.postStream.posts;
+    final postNumber =
+        _resolvedViewportPostNumber ?? posts?.firstOrNull?.postNumber;
+    // 目标楼层尚未加载时保留定位，避免把其他楼层的正文当成摘录。
+    final anchor = posts?.where((p) => p.postNumber == postNumber).firstOrNull;
+    return ReadLaterItem(
+      topicId: widget.topicId,
+      title: detail?.title ?? widget.initialTitle ?? '',
+      scrollToPostNumber: postNumber,
+      excerpt: anchor == null
           ? null
-          : posts.firstWhere(
-              (p) => p.postNumber == viewportPostNumber,
-              orElse: () => posts.first,
-            );
-      final item = ReadLaterItem(
-        topicId: widget.topicId,
-        title: detail?.title ?? widget.initialTitle ?? '',
-        scrollToPostNumber: viewportPostNumber,
-        excerpt: anchorPost == null
-            ? null
-            : ReadLaterItem.excerptFromCooked(anchorPost.cooked),
-        addedAt: DateTime.now(),
-      );
-      final success = notifier.add(item);
-      if (success) {
-        ToastService.showSuccess(S.current.topicDetail_addToReadLaterSuccess);
-      } else {
-        ToastService.showError(
-          S.current.topicDetail_readLaterFull(maxReadLaterItems),
-        );
-      }
-    }
+          : ReadLaterItem.excerptFromCooked(anchor.cooked),
+      addedAt: DateTime.now(),
+    );
   }
 
   void _handleVoteChanged(int newVoteCount, bool userVoted) {
@@ -917,23 +884,105 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   void _shareAsImage() {
-    final params = _params;
-    final detail = ref.read(topicDetailProvider(params)).value;
-    if (detail == null) return;
-
-    // 尝试获取已加载的主帖，如果没有则传 null，ShareImagePreview 会自动获取
-    final firstPost = detail.postStream.posts
-        .where((p) => p.postNumber == 1)
-        .firstOrNull;
-    ShareImagePreview.show(context, detail, post: firstPost);
+    if (_selectingForShare || !mounted) return;
+    SelectionCoordinator.instance.clearActive();
+    if (_isOverlayVisibleNotifier.value) _toggleExpandedHeader();
+    setState(() => _selectingForShare = true);
   }
 
   void _sharePostAsImage(Post post) {
+    if (!mounted) return;
+    if (!canSharePost(
+      post,
+      ref.read(preferencesProvider).normalizedBlockedUsernames,
+    )) {
+      ToastService.showInfo(context.l10n.share_postUnavailable);
+      return;
+    }
+    _shareAsImage();
+    if (!_shareSelection.contains(post)) _shareSelection.toggle(post);
+  }
+
+  void _cancelShareSelection() {
+    setState(() => _selectingForShare = false);
+    _shareSelection.clear();
+  }
+
+  Future<void> _shareFirstPostAsImage() async {
+    if (!_selectingForShare || _shareSelection.posts.isNotEmpty) return;
     final params = _params;
     final detail = ref.read(topicDetailProvider(params)).value;
-    if (detail == null) return;
+    if (detail == null || detail.isPrivateMessage) return;
 
-    ShareImagePreview.show(context, detail, post: post);
+    // 筛选后列表首项未必是主帖。只按真实楼号查找，不切换阅读窗口。
+    final nested = _isNestedView
+        ? ref.read(nestedTopicProvider(_activeNestedParams)).value
+        : null;
+    var post =
+        nested?.opPost ??
+        detail.postStream.posts.where((p) => p.postNumber == 1).firstOrNull;
+    if (post == null) {
+      try {
+        post = await _shareSelection.loadFirstPost(
+          () => ref
+              .read(discourseServiceProvider)
+              .getPostByNumber(params.topicId, 1),
+        );
+      } catch (_) {
+        if (mounted && _selectingForShare && _params == params) {
+          ToastService.showError(context.l10n.share_getPostFailed);
+        }
+        return;
+      }
+      if (!mounted ||
+          post == null ||
+          _params != params ||
+          !_selectingForShare ||
+          !_isParentActive ||
+          _route?.isCurrent == false) {
+        return;
+      }
+    }
+    if (post.postNumber != 1 ||
+        !canSharePost(
+          post,
+          ref.read(preferencesProvider).normalizedBlockedUsernames,
+        )) {
+      ToastService.showInfo(context.l10n.share_postUnavailable);
+      return;
+    }
+    _shareSelection.toggle(post);
+    await _generateShareImage();
+  }
+
+  Future<void> _generateShareImage() async {
+    final detail = ref.read(topicDetailProvider(_params)).value;
+    if (detail == null) return;
+    final blocked = ref.read(preferencesProvider).normalizedBlockedUsernames;
+    _shareSelection.refresh(detail.postStream.posts, blocked);
+    if (_isNestedView) {
+      final tree = ref.read(nestedTopicProvider(_activeNestedParams)).value;
+      if (tree != null) {
+        Iterable<Post> loadedPosts() sync* {
+          if (tree.opPost case final op?) yield op;
+          final pending = [...tree.roots, ?tree.contextChain];
+          while (pending.isNotEmpty) {
+            final node = pending.removeLast();
+            yield node.post;
+            pending.addAll(node.children);
+          }
+        }
+
+        _shareSelection.refresh(loadedPosts(), blocked);
+      }
+    }
+    final posts = _shareSelection.snapshot();
+    if (posts.isEmpty) {
+      ToastService.showInfo(context.l10n.share_postUnavailable);
+      return;
+    }
+    final done = await ShareImagePreview.show(context, detail, posts: posts);
+    if (mounted && done == true) _cancelShareSelection();
   }
 
   Post? _currentShortcutPost() {
@@ -963,13 +1012,6 @@ extension _UserActions on _TopicDetailPageState {
     return post;
   }
 
-  /// 预取草稿(利用弹层动画时间并行加载);[released] 非空时先等快捷回复
-  /// 交出的草稿保存落定,取到的才是最新序号
-  Future<Draft?> _preloadDraftAfter(Future<void>? released, String draftKey) {
-    if (released == null) return DiscourseService().getDraft(draftKey);
-    return released.then((_) => DiscourseService().getDraft(draftKey));
-  }
-
   /// 回复发出后:并入帖子流并滚到新帖,不在当前窗口时给可跳转的提示
   void _afterReplyPosted(Post newPost, bool wasAtBottom) {
     _updateNestedViewAfterReply(newPost);
@@ -989,11 +1031,6 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   Future<void> _handleQuotePost(Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
-
     String markdown = '';
     final raw = await DiscourseService().getPostRaw(post.id);
     if (raw != null && raw.trim().isNotEmpty) {
@@ -1013,69 +1050,7 @@ extension _UserActions on _TopicDetailPageState {
       topicId: widget.topicId,
     );
 
-    ({Rect rect, double radius, Color color})? morph;
-    Future<void>? draftReleased;
-    if (_quickReplyEnabled) {
-      if (_replySession.active ||
-          !await _prefersFullEditor(target: post, quote: quote)) {
-        await _replySession.insertQuote(quote, target: post);
-        return;
-      }
-      if (!mounted) return;
-      // 直接打开完整编辑器:从底栏回复胶囊长出;草稿在后台交接,不等保存
-      draftReleased = _replySession.releaseForFullEditor();
-      morph = _replyEntryMorphSource();
-    }
-    if (_dockedComposerEnabled) {
-      await _dockedComposer.open(target: post, quote: quote);
-      return;
-    }
-
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = _preloadDraftAfter(draftReleased, draftKey);
-
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      morphFrom: morph?.rect,
-      morphFromRadius: morph?.radius ?? 0,
-      morphFromColor: morph?.color,
-      returnAnchor: _replyEntryMorphSource,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        ToastService.show(
-          S.current.post_replySent,
-          type: ToastType.success,
-          actionLabel: S.current.post_replySentAction,
-          onAction: () => _scrollToPost(newPost.postNumber),
-        );
-      }
-    }
+    await _handleReply(post, quote: quote);
   }
 
   Future<void> _togglePostLike(Post post) async {
@@ -1168,13 +1143,20 @@ extension _UserActions on _TopicDetailPageState {
 
     final prevTopicBookmarked =
         ref.read(topicDetailProvider(_params)).value?.bookmarked ?? false;
+    final bookmarkAccountContext = NotionBookmarkAutoSync.captureAccountContext(
+      ref,
+    );
     notifier.updatePost(post.copyWith(bookmarked: true));
 
     final int bookmarkId;
     try {
       bookmarkId = await DiscourseService().bookmarkPost(post.id);
     } on DioException catch (_) {
-      if (mounted) {
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
         notifier.restorePostBookmarkLocally(
           post,
           previousTopicBookmarked: prevTopicBookmarked,
@@ -1182,19 +1164,29 @@ extension _UserActions on _TopicDetailPageState {
       }
       return;
     } catch (e, s) {
-      if (mounted) {
+      if (mounted &&
+          NotionBookmarkAutoSync.isAccountContextValid(
+            ref,
+            bookmarkAccountContext,
+          )) {
         notifier.restorePostBookmarkLocally(
           post,
           previousTopicBookmarked: prevTopicBookmarked,
         );
+        AppErrorHandler.handleUnexpected(e, s);
       }
-      AppErrorHandler.handleUnexpected(e, s);
       return;
     } finally {
       _isBookmarking = false;
     }
 
-    if (!mounted) return;
+    if (!mounted ||
+        !NotionBookmarkAutoSync.isAccountContextValid(
+          ref,
+          bookmarkAccountContext,
+        )) {
+      return;
+    }
 
     final createdPost = post.copyWith(
       bookmarked: true,
@@ -1212,6 +1204,7 @@ extension _UserActions on _TopicDetailPageState {
         postId: post.id,
         detail: ref.read(topicDetailProvider(_params)).value,
         post: createdPost,
+        accountContext: bookmarkAccountContext,
       ),
     );
 
@@ -1516,10 +1509,6 @@ extension _UserActions on _TopicDetailPageState {
 
   /// 处理划词引用
   Future<void> _handleQuoteSelection(String selectedText, Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
     final codePayload = CodeSelectionContextTracker.instance.decodePayload(
       selectedText,
     );
@@ -1561,148 +1550,12 @@ extension _UserActions on _TopicDetailPageState {
       topicId: widget.topicId,
     );
 
-    // 预加载草稿
-    ({Rect rect, double radius, Color color})? morph;
-    Future<void>? draftReleased;
-    if (_quickReplyEnabled) {
-      if (_replySession.active ||
-          !await _prefersFullEditor(target: post, quote: quote)) {
-        await _replySession.insertQuote(quote, target: post);
-        return;
-      }
-      if (!mounted) return;
-      // 直接打开完整编辑器:从底栏回复胶囊长出;草稿在后台交接,不等保存
-      draftReleased = _replySession.releaseForFullEditor();
-      morph = _replyEntryMorphSource();
-    }
-    if (_dockedComposerEnabled) {
-      await _dockedComposer.open(target: post, quote: quote);
-      return;
-    }
-
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = _preloadDraftAfter(draftReleased, draftKey);
-
-    // 打开回复框，预填引用内容（回复给被引用的帖子）
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      morphFrom: morph?.rect,
-      morphFromRadius: morph?.radius ?? 0,
-      morphFromColor: morph?.color,
-      returnAnchor: _replyEntryMorphSource,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => _scrollToPost(newPost.postNumber),
-          );
-        }
-      }
-    }
+    await _handleReply(post, quote: quote);
   }
 
   /// 处理图片引用（quote 已在 ImageContextMenu 中构建好）
-  Future<void> _handleImageQuote(String quote, Post post) async {
-    final params = _params;
-    final notifier = ref.read(topicDetailProvider(params).notifier);
-    final detail = ref.read(topicDetailProvider(params)).value;
-    final wasAtBottom = !notifier.hasMoreAfter;
-
-    // 预加载草稿
-    ({Rect rect, double radius, Color color})? morph;
-    Future<void>? draftReleased;
-    if (_quickReplyEnabled) {
-      if (_replySession.active ||
-          !await _prefersFullEditor(target: post, quote: quote)) {
-        await _replySession.insertQuote(quote, target: post);
-        return;
-      }
-      if (!mounted) return;
-      // 直接打开完整编辑器:从底栏回复胶囊长出;草稿在后台交接,不等保存
-      draftReleased = _replySession.releaseForFullEditor();
-      morph = _replyEntryMorphSource();
-    }
-    if (_dockedComposerEnabled) {
-      await _dockedComposer.open(target: post, quote: quote);
-      return;
-    }
-
-    final draftKey = Draft.replyKey(
-      widget.topicId,
-      replyToPostNumber: post.postNumber,
-    );
-    final preloadedDraftFuture = _preloadDraftAfter(draftReleased, draftKey);
-
-    // 打开回复框，预填引用内容
-    final newPost = await showReplySheet(
-      context: context,
-      topicId: widget.topicId,
-      categoryId: detail?.categoryId,
-      replyToPost: post,
-      initialContent: quote,
-      morphFrom: morph?.rect,
-      morphFromRadius: morph?.radius ?? 0,
-      morphFromColor: morph?.color,
-      returnAnchor: _replyEntryMorphSource,
-      topicTitle: detail?.title,
-      preloadedDraftFuture: preloadedDraftFuture,
-      isPrivateMessageTopic: detail?.isPrivateMessage ?? false,
-      isPmWithNonHumanUser: detail?.pmWithNonHumanUser ?? false,
-      shortcutSurface: const ShortcutSurfaceConfig(
-        id: ShortcutSurfaceIds.replyComposer,
-        triggerAction: ShortcutAction.quotePost,
-        repeatActions: ShortcutSurfaceActionSets.replyComposerTriggers,
-      ),
-    );
-
-    if (newPost != null && mounted) {
-      _updateNestedViewAfterReply(newPost);
-
-      final addedToView = ref
-          .read(topicDetailProvider(params).notifier)
-          .addPost(newPost, wasAtBottom: wasAtBottom);
-      if (addedToView) {
-        _scrollAfterKeyboardDismiss(newPost.postNumber);
-      } else {
-        if (mounted) {
-          ToastService.show(
-            S.current.post_replySent,
-            type: ToastType.success,
-            actionLabel: S.current.post_replySentAction,
-            onAction: () => unawaited(_jumpToPostInTopic(newPost.postNumber)),
-          );
-        }
-      }
-    }
-  }
+  Future<void> _handleImageQuote(String quote, Post post) =>
+      _handleReply(post, quote: quote);
 
   /// 当前活跃的嵌套视图 family 参数(context 定位模式带目标楼层)
   NestedTopicParams get _activeNestedParams => NestedTopicParams(
@@ -1852,6 +1705,20 @@ extension _UserActions on _TopicDetailPageState {
   }
 
   void _applyPostUpdate(TopicDetailNotifier notifier, PostUpdate update) {
+    // 日程数据只随首帖返回。修改或删除回复里的最后一个日期时，
+    // 服务端会删除日程，但不会再发 calendar_change。
+    if (update.type == TopicMessageType.calendarChanged ||
+        update.type == TopicMessageType.revised ||
+        update.type == TopicMessageType.deleted ||
+        update.type == TopicMessageType.destroyed) {
+      final stream = ref.read(topicDetailProvider(_params)).value?.postStream;
+      final first = stream?.posts.firstOrNull;
+      if (first != null && first.postNumber == 1 &&
+          (update.type == TopicMessageType.calendarChanged ||
+           (first.id != update.postId && first.calendar?.entries.isNotEmpty == true))) {
+        notifier.refreshPost(first.id, preserveCooked: true);
+      }
+    }
     switch (update.type) {
       case TopicMessageType.created:
         notifier.onNewPostCreated(update.postId);

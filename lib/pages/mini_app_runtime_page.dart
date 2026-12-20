@@ -122,7 +122,6 @@ class _MiniAppRuntimePageState extends State<MiniAppRuntimePage> {
                   WindowsWebViewEnvironmentService.instance.environment,
               initialSettings: WebViewSettings.visible
                 ..useShouldOverrideUrlLoading = true,
-              initialUserScripts: WebViewSettings.compatPolyfillScripts,
               shouldOverrideUrlLoading: _shouldOverrideUrlLoading,
               onReceivedServerTrustAuthRequest: (_, challenge) =>
                   WebViewSettings.handleServerTrustAuthRequest(challenge),

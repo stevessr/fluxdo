@@ -25,7 +25,7 @@ import '../../utils/link_launcher.dart';
 import '../../utils/quote_builder.dart';
 
 import 'package:fluxdo_render/fluxdo_render.dart'
-    show SelectionCoordinator, TocEntry;
+    show SelectionCoordinator, SelectionViewportInsetsScope, TocEntry;
 import 'package:uuid/uuid.dart';
 
 import 'dart:async';
@@ -45,6 +45,8 @@ import '../login_page.dart';
 import '../topic_reader_page/topic_reader_page.dart';
 import '../../utils/share_utils.dart';
 import '../../widgets/common/hero_image.dart';
+import '../../widgets/common/predictive_back_overlay_handler.dart';
+import '../../widgets/layout/pane_projection_back_scope.dart';
 import '../../providers/preferences_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../reading_settings_page.dart';
@@ -67,6 +69,7 @@ import '../../services/log/bookmark_edit_trace.dart';
 import '../../services/navigation/app_route_observer.dart';
 import '../../utils/hero_visibility_controller.dart';
 import '../../widgets/content/lazy_load_scope.dart';
+import '../../widgets/content/calendar/calendar_post_scope.dart';
 import '../../widgets/post/post_item_skeleton.dart';
 import '../../widgets/post/post_item/widgets/post_flag_sheet.dart';
 import '../../widgets/post/post_replies_sheet.dart';
@@ -104,12 +107,14 @@ import 'widgets/topic_toc_panel.dart';
 import 'widgets/topic_detail_header.dart';
 import '../../widgets/layout/master_detail_layout.dart';
 import '../../widgets/share/share_image_preview.dart';
+import '../../widgets/share/share_post_selection.dart';
 import '../../widgets/share/export_sheet.dart';
 import '../../widgets/bookmark/bookmark_edit_sheet_launcher.dart';
 import '../../widgets/bookmark/mobile_topic_workspace_app_bar.dart';
 import '../../widgets/search/topic_search_view.dart';
 import '../../providers/read_later_provider.dart';
 import '../../models/read_later_item.dart';
+import '../../widgets/read_later/read_later_actions.dart';
 import '../../providers/topic_search_provider.dart';
 import '../../providers/topic_toc_provider.dart';
 import '../edit_topic_page.dart';
@@ -134,6 +139,24 @@ part 'actions/_filter_actions.dart';
 
 /// 话题详情页面
 class TopicDetailPage extends ConsumerStatefulWidget {
+  // 按窗口登记实例。详情可能嵌在标签或双栏中，单看根路由或缓存无法判断可见性。
+  static final _mountedPages = Provider((ref) => <_TopicDetailPageState>{});
+
+  /// 仅让前台话题接管续读，保留当前实例的滚动位置和跳转历史。
+  static bool resumeIfCurrent(
+    NavigatorState root, {
+    required int topicId,
+    int? postNumber,
+  }) {
+    final container = ProviderScope.containerOf(root.context, listen: false);
+    for (final page in container.read(_mountedPages)) {
+      if (!page._isCurrentDetail(root, topicId)) continue;
+      page._resumeReading(postNumber);
+      return true;
+    }
+    return false;
+  }
+
   final int topicId;
   final String? initialTitle;
   final int? scrollToPostNumber; // 外部控制的跳转位置（如从通知跳转到指定楼层）
@@ -218,8 +241,11 @@ class TopicDetailPage extends ConsumerStatefulWidget {
 
 class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin, RouteAware {
+  late final _mountedPages = ref.read(TopicDetailPage._mountedPages);
   late ProviderContainer _providerContainer;
   final _imageRefreshRevision = ValueNotifier<int>(0);
+  final _shareSelection = SharePostSelection();
+  bool _selectingForShare = false;
 
   /// 唯一实例 ID，确保每次打开页面都创建新的 provider 实例
   /// 支持外部传入以在布局切换时复用同一个 provider
@@ -378,6 +404,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   // AI 滑动入口相关
   late final PageController _pageController;
   final ValueNotifier<int> _currentPageNotifier = ValueNotifier<int>(0);
+  late final PredictiveBackOverlayHandler _aiPageBackHandler;
   bool _aiGuideChecked = false;
   late final ShortcutScopeBinding _shortcutScopeBinding = ShortcutScopeBinding(
     ref: ref,
@@ -412,6 +439,40 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   /// 初始定位期间被抑制的 eyeline 上报楼层（定位完成后回放）
   int? _suppressedEyelinePostNumber;
 
+  /// 是否已向 topicChannelProvider 同步过首屏位点（缓存命中兜底用）
+  bool _topicChannelSynced = false;
+
+  late final ({int id, String username})? _visitAccount;
+  bool _visitRecorded = false;
+  void Function(int)? _saveVisitPosition;
+
+  bool get _visitVisible =>
+      _isRouteVisible && _isParentActive && _isAppForeground && !_isRoutePopped;
+
+  // 只记录实际显示的正文，预览、后台标签和未完成的转场不算浏览。
+  void _recordVisit(TopicDetail detail) {
+    if (_visitRecorded ||
+        !_visitVisible ||
+        _visitAccount == null ||
+        widget.topicId != detail.id ||
+        ref.read(browsingAccount) != _visitAccount) {
+      return;
+    }
+    _visitRecorded = true;
+    _saveVisitPosition = ref
+        .read(recentlyViewedTopicsProvider.notifier)
+        .record(detail, postNumber: _resolvedViewportPostNumber);
+  }
+
+  // 离开或切后台时才保存最终楼层，避免滚动过程中反复写盘。
+  void _rememberVisitPosition() {
+    final save = _saveVisitPosition;
+    final position = _resolvedViewportPostNumber;
+    if (save != null && position != null) {
+      scheduleMicrotask(() => save(position));
+    }
+  }
+
   bool get _usesEmbeddedMobileWorkspaceChrome {
     return widget.embeddedMode &&
         PlatformUtils.isMobile &&
@@ -427,9 +488,46 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   int? get _resolvedShortcutPostNumber =>
       _controller.effectivePostNumberForActions ?? _resolvedViewportPostNumber;
 
+  bool _isCurrentDetail(NavigatorState root, int topicId) {
+    if (!mounted ||
+        widget.topicId != topicId ||
+        !_isParentActive ||
+        widget.truncateOnPush ||
+        _isRoutePopped) {
+      return false;
+    }
+    // 内层导航的栈顶仍可能被根导航上的其他页面覆盖。
+    var route = _route;
+    while (route != null && route.isCurrent) {
+      final navigator = route.navigator;
+      if (navigator == root) return true;
+      if (navigator == null || !navigator.mounted) return false;
+      route = ModalRoute.of(navigator.context);
+    }
+    return false;
+  }
+
+  void _resumeReading(int? postNumber) {
+    _bottomMenuSession.close();
+    if (_currentPageNotifier.value != 0 && _pageController.hasClients) {
+      _returnFromAiPage();
+    }
+    if (postNumber == null || postNumber <= 0) return;
+    final current = _isNestedView
+        ? _nestedReadingSession.position?.postNumber ?? _nestedTargetPostNumber
+        : _resolvedViewportPostNumber;
+    if (current == postNumber ||
+        (!_isNestedView &&
+            _controller.visiblePostNumbers.contains(postNumber))) {
+      return;
+    }
+    unawaited(_handleExternalScrollTargetUpdate(postNumber));
+  }
+
   @override
   void initState() {
     super.initState();
+    _mountedPages.add(this);
     _inlinePostsStore = InlinePostsStore.acquire(_instanceId);
     WidgetsBinding.instance.addObserver(this);
     _isParentActive = widget.parentActive;
@@ -478,7 +576,8 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
           }
         });
 
-    final trackEnabled = ref.read(currentUserProvider).value != null;
+    _visitAccount = ref.read(browsingAccount);
+    final trackEnabled = _visitAccount != null;
     _topicSearchNotifier = ref.read(
       topicSearchProvider(widget.topicId).notifier,
     );
@@ -575,6 +674,35 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       _attachScrollIdleFlush();
     });
     _pageController = PageController(initialPage: 0);
+    _aiPageBackHandler = PredictiveBackOverlayHandler(
+      order: 15,
+      isEnabled: () =>
+          mounted &&
+          _currentPageNotifier.value != 0 &&
+          _pageController.positions.length == 1 &&
+          (ModalRoute.of(context)?.isCurrent ?? false),
+      onStart: () {},
+      onUpdate: (progress) {
+        if (!mounted || _pageController.positions.length != 1) return;
+        final pos = _pageController.position;
+        final extent = pos.viewportDimension;
+        if (extent <= 0) return;
+        _pageController.jumpTo(extent * (1.0 - progress).clamp(0.0, 1.0));
+      },
+      onCancel: () {
+        if (!mounted || _pageController.positions.length != 1) return;
+        _pageController.animateToPage(
+          1,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      },
+      onCommit: () {
+        if (mounted && _pageController.positions.length == 1) {
+          _returnFromAiPage();
+        }
+      },
+    )..attach();
 
     // 桌面端：注册 J/K 帖子导航 + AI 面板切换
     if (PlatformUtils.isDesktop) {
@@ -847,6 +975,10 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       _exitSearchMode();
       return;
     }
+    if (_selectingForShare) {
+      _cancelShareSelection();
+      return;
+    }
     if (_currentPageNotifier.value != 0) {
       _returnFromAiPage();
       return;
@@ -905,6 +1037,10 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   /// 处理了嵌入式（平行视界）与普通路由两种形态。
   void _handleTopicDestroyed() {
     if (!mounted) return;
+    if (_saveVisitPosition != null &&
+        ref.read(browsingAccount) == _visitAccount) {
+      ref.read(recentlyViewedTopicsProvider.notifier).remove(widget.topicId);
+    }
     ToastService.showInfo(S.current.topicDetail_topicDestroyed);
     _leaveTopicPage();
   }
@@ -1009,6 +1145,8 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
 
   @override
   void dispose() {
+    _rememberVisitPosition();
+    _mountedPages.remove(this);
     InlinePostsStore.release(_instanceId);
     _idleFlushPosition?.isScrollingNotifier.removeListener(_onScrollIdle);
     _idleFlushPosition = null;
@@ -1024,6 +1162,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       appRouteObserver.unsubscribe(this);
     }
     WidgetsBinding.instance.removeObserver(this);
+    _shareSelection.dispose();
     _imageRefreshRevision.dispose();
     _expandController.dispose();
     _showTitleNotifier.dispose();
@@ -1031,6 +1170,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     _isOverlayVisibleNotifier.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
+    _aiPageBackHandler.dispose();
     _pageController.dispose();
     _currentPageNotifier.dispose();
     _controller.scrollController.removeListener(_onScroll);
@@ -1125,8 +1265,8 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     // 被图片查看器/弹窗/子路由临时覆盖（didPushNext）、父级切换或切后台时只暂停计时，
     // 保留 _totalTimings 与 _readPosts，避免反复开关图片高频发送 POST /topics/timings。
     final shouldTrack = _controller.trackEnabled && !_isRoutePopped;
-    final shouldFocus =
-        shouldTrack && _isRouteVisible && _isParentActive && _isAppForeground;
+    final shouldFocus = _controller.trackEnabled && _visitVisible;
+    if (!shouldFocus) _rememberVisitPosition();
 
     final runningChanged = shouldTrack != _isScreenTrackRunning;
     final focusChanged = _screenTrack.hasFocus != shouldFocus;
@@ -1502,6 +1642,17 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       );
     }
 
+    if (_selectingForShare) {
+      return ShareSelectionBar(
+        selection: _shareSelection,
+        onCancel: _cancelShareSelection,
+        onShareFirstPost: detail != null && !detail.isPrivateMessage
+            ? _shareFirstPostAsImage
+            : null,
+        onGenerate: _generateShareImage,
+      );
+    }
+
     // 正常模式下的 AppBar
     return PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
@@ -1855,9 +2006,11 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   }) {
     final bookmarkTarget = _bookmarkEditTarget(detail);
     final hasEditableBookmark = bookmarkTarget != null || detail.bookmarked;
-    final isInReadLater = ref
-        .read(readLaterProvider.notifier)
-        .contains(widget.topicId);
+    final isInReadLater = ref.watch(
+      readLaterProvider.select(
+        (items) => items.any((item) => item.topicId == widget.topicId),
+      ),
+    );
     // 指定入口双闸:assign_enabled 是插件总开关(未装插件时该键不存在),
     // can_assign 是当前用户权限——只看后者的话,没权限的人点了直接吃
     // 服务端 403;只看前者的话,普通用户会看到自己用不了的入口。
@@ -1930,7 +2083,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
           onTap: doBookmark,
         ),
         MenuQuickAction(
-          icon: Symbols.layers_rounded,
+          icon: Symbols.book_ribbon_rounded,
           tooltip: isInReadLater
               ? context.l10n.topicDetail_removeFromReadLater
               : context.l10n.topicDetail_addToReadLater,
@@ -2378,10 +2531,14 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       return;
     }
     final draftKey = _replySession.draftKey;
+    final pending = _replySession.pendingWrite(draftKey);
+    if (pending != null) _replyDraftPreview.value = null;
     final store = ref.read(localDraftStoreProvider);
     unawaited(() async {
       String? preview;
       try {
+        if (pending != null) await pending;
+        if (!mounted || seq != _replyDraftReadSeq) return;
         final account = await DiscourseService().getUsername();
         if (account != null) {
           final entry = await store.read(account, draftKey);
@@ -2423,6 +2580,15 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     _refreshReplyDraftPreview();
   }
 
+  void _onReplyDraftClosed(String content, Future<void>? saved) {
+    // 通常在路由退出时交接，直接卸载时也要避开当前帧的组件销毁过程。
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      _replySession.resumeFromFullEditor(content, saved);
+      _refreshReplyDraftPreview();
+    });
+  }
+
   void _onBottomMenuActiveChanged() {
     if (_bottomMenuSession.active && _replySession.active) {
       _replySession.close();
@@ -2451,7 +2617,8 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       case ReplyComposerMode.auto:
         if (!prefs.useRichComposer) return false;
         if (quote != null) return true;
-        final draft = _replySession.hasContent
+        final draft =
+            _replySession.hasContent && target?.id == _replySession.target?.id
             ? _replySession.text.text
             : await _readLocalDraftText(
                 Draft.replyKey(
@@ -2464,6 +2631,8 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   }
 
   Future<String?> _readLocalDraftText(String draftKey) async {
+    // 正文仍在会话中时已直接读取，空白状态不要用删除前的快照判断编辑器类型。
+    if (_replySession.pendingWrite(draftKey) != null) return null;
     try {
       final account = await DiscourseService().getUsername();
       if (account == null) return null;
@@ -2673,18 +2842,11 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       from.snapshot?.dispose();
       return;
     }
-    final handed = await _replySession.prepareHandOff();
-    if (!mounted) {
-      from.snapshot?.dispose();
-      return;
-    }
     // 草稿在后台交接:不等保存往返,编辑器立即展开
-    final released = _replySession.releaseDraftInBackground();
+    final handed = _replySession.prepareHandOff();
     await _handleReply(
       handed.target,
-      initialContent: handed.content.trim().isEmpty ? null : handed.content,
-      forceFullEditor: true,
-      initialContentIsComplete: true,
+      handoff: handed,
       morphFrom: from.rect,
       morphFromRadius: from.radius,
       morphFromColor: from.color,
@@ -2693,7 +2855,6 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       onHandoffComplete: () {
         if (mounted) _replySession.finishHandOff();
       },
-      draftReleased: released,
     );
   }
 
@@ -2712,7 +2873,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   void _handleReplyEntryTap() {
     final isLoggedIn = ref.read(currentUserProvider).value != null;
     if (isLoggedIn) {
-      unawaited(_handleReply(null));
+      unawaited(_handleReply(_replySession.resumeTarget));
     } else {
       unawaited(_goToLoginFromBottomBar());
     }
@@ -3097,6 +3258,22 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     );
     final notifier = ref.read(topicDetailProvider(params).notifier);
 
+    if (hasDetail && !_topicChannelSynced) {
+      _topicChannelSynced = true;
+      final cachedLastId = ref
+          .read(topicDetailProvider(params))
+          .value
+          ?.messageBusLastId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        try {
+          ref
+              .read(topicChannelProvider(widget.topicId).notifier)
+              .subscribeTopicChannel(messageBusLastId: cachedLastId);
+        } catch (_) {}
+      });
+    }
+
     // 会话已读集合变化(timings 上报成功后 markAsRead)只需推给 controller
     // 供 screenTrack 计算 readOnscreen,不触发 rebuild —— 与
     // _buildPostListContent 里的 ref.read 配对(那里承担 detail 变化时的重算)。
@@ -3146,7 +3323,6 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
               .read(topicChannelProvider(widget.topicId).notifier)
               .clearReloadRequest();
           _handleReloadTopic(notifier, next.refreshStreamRequested);
-          return;
         }
 
         if (next.removedFromPrivateMessage &&
@@ -3179,7 +3355,6 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
               .read(topicChannelProvider(widget.topicId).notifier)
               .clearNotificationLevelChange();
           notifier.updateNotificationLevelLocally(level);
-          return;
         }
 
         // 3. stats 更新
@@ -3239,6 +3414,12 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     ref.listen(topicDetailProvider(params), (previous, next) {
       if (!context.mounted) return;
       final detail = next.value;
+      if (_selectingForShare && detail != null) {
+        _shareSelection.refresh(
+          detail.postStream.posts,
+          ref.read(preferencesProvider).normalizedBlockedUsernames,
+        );
+      }
       // 记录话题标题到会话状态，供用户卡片「基于话题的私信」预填标题
       //
       // 平行视界下这个话题面板可能在 listener 触发的同一拍被压栈顶替
@@ -3253,6 +3434,10 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
           ref
               .read(topicSessionProvider(widget.topicId).notifier)
               .setTopicTitle(detail.title);
+          _topicChannelSynced = true;
+          ref
+              .read(topicChannelProvider(widget.topicId).notifier)
+              .subscribeTopicChannel(messageBusLastId: detail.messageBusLastId);
         } catch (_) {}
       }
       // 默认树形在首屏即进入骨架，详情到达后只做适用性判断，避免先画平铺。
@@ -3375,6 +3560,15 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
 
     final searchState = ref.watch(topicSearchProvider(widget.topicId));
     final isSearchMode = searchState.isSearchMode;
+    final hasActiveToolbar = isSearchMode || _selectingForShare;
+    void exitActiveToolbar() {
+      if (isSearchMode) {
+        _exitSearchMode();
+      } else if (_selectingForShare) {
+        _cancelShareSelection();
+      }
+    }
+
     final hasAiModel = ref.watch(hasAvailableAiModelProvider);
     final useSwipeEntry = ref.watch(
       preferencesProvider.select((p) => p.aiSwipeEntry),
@@ -3462,14 +3656,15 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     if (!hasAiModel || !useSwipeEntry) {
       return _wrapEmbeddedStack(
         LazyLoadScope(
-          child: PopScope(
-            canPop: !isSearchMode,
-            onPopInvokedWithResult: (bool didPop, dynamic result) {
-              if (!didPop) {
-                _exitSearchMode();
-              }
-            },
-            child: topicPage,
+          child: PaneProjectionBackBlocker(
+            blocking: hasActiveToolbar,
+            child: PopScope(
+              canPop: !hasActiveToolbar,
+              onPopInvokedWithResult: (bool didPop, dynamic result) {
+                if (!didPop) exitActiveToolbar();
+              },
+              child: topicPage,
+            ),
           ),
         ),
       );
@@ -3481,67 +3676,60 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
         valueListenable: _currentPageNotifier,
         builder: (context, currentPage, _) {
           final isOnAiPage = currentPage != 0;
-          return PopScope(
-            canPop: !isSearchMode && !isOnAiPage,
-            onPopInvokedWithResult: (bool didPop, dynamic result) {
-              if (!didPop) {
-                if (isOnAiPage) {
-                  _returnFromAiPage();
-                } else {
-                  _exitSearchMode();
-                }
-              }
-            },
-            child: DirectionalPageView(
-              controller: _pageController,
-              physics: isSearchMode
-                  ? const NeverScrollableScrollPhysics()
-                  : const ClampingScrollPhysics(),
-              onPageChanged: (page) {
-                _currentPageNotifier.value = page;
-                // 离开 AI 页面时取消输入框焦点，防止返回时键盘意外弹出
-                if (page != 1) {
-                  FocusManager.instance.primaryFocus?.unfocus();
+          return PaneProjectionBackBlocker(
+            blocking: hasActiveToolbar || isOnAiPage,
+            child: PopScope(
+              canPop: !hasActiveToolbar && !isOnAiPage,
+              onPopInvokedWithResult: (bool didPop, dynamic result) {
+                if (!didPop) {
+                  if (isOnAiPage) {
+                    _returnFromAiPage();
+                  } else {
+                    exitActiveToolbar();
+                  }
                 }
               },
-              children: [
-                _KeepAlivePage(child: topicPage),
-                _KeepAlivePage(
-                  child: Consumer(
-                    builder: (context, ref, _) {
-                      final detail = ref
-                          .watch(topicDetailProvider(params))
-                          .value;
-                      return AiChatPage(
-                        topicId: widget.topicId,
-                        detail: detail,
-                        embedded: true,
-                        onEscape: _returnFromAiPage,
-                        onReplyToTopic: detail == null
-                            ? null
-                            : (imageMarkdown) {
-                                _pageController.animateToPage(
-                                  0,
-                                  duration: const Duration(milliseconds: 300),
-                                  curve: Curves.easeOutCubic,
-                                );
-                                showReplySheet(
-                                  context: context,
-                                  topicId: widget.topicId,
-                                  categoryId: detail.categoryId,
-                                  initialContent: '$imageMarkdown\n',
-                                  topicTitle: detail.title,
-                                  isPrivateMessageTopic:
-                                      detail.isPrivateMessage,
-                                  isPmWithNonHumanUser:
-                                      detail.pmWithNonHumanUser,
-                                );
-                              },
-                      );
-                    },
+              child: DirectionalPageView(
+                controller: _pageController,
+                physics: hasActiveToolbar
+                    ? const NeverScrollableScrollPhysics()
+                    : const ClampingScrollPhysics(),
+                onPageChanged: (page) {
+                  _currentPageNotifier.value = page;
+                  // 离开 AI 页面时取消输入框焦点，防止返回时键盘意外弹出
+                  if (page != 1) {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                  }
+                },
+                children: [
+                  _KeepAlivePage(child: topicPage),
+                  _KeepAlivePage(
+                    child: Consumer(
+                      builder: (context, ref, _) {
+                        final detail = ref
+                            .watch(topicDetailProvider(params))
+                            .value;
+                        return AiChatPage(
+                          topicId: widget.topicId,
+                          detail: detail,
+                          embedded: true,
+                          onEscape: _returnFromAiPage,
+                          onReplyToTopic: detail == null
+                              ? null
+                              : (imageMarkdown) {
+                                  _pageController.animateToPage(
+                                    0,
+                                    duration: const Duration(milliseconds: 300),
+                                    curve: Curves.easeOutCubic,
+                                  );
+                                  _replyWithAiImage(imageMarkdown);
+                                },
+                        );
+                      },
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         },
@@ -3563,6 +3751,23 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
   /// 分栏本身没问题，但链接点击时 stackProvider 始终为 null——根因就是
   /// 这个分支漏包）。
   Widget _wrapEmbeddedStack(Widget child) {
+    child = TopicReplyScope(
+      topicId: widget.topicId,
+      onReply: (sheetContext, target, {initialContent, quote}) {
+        if (!mounted) return;
+        // 窄屏仍在楼层详情上方打开完整编辑器，宽屏先让出被遮挡的停靠区。
+        if (_dockedComposerEnabled) Navigator.of(sheetContext).pop();
+        unawaited(
+          _handleReply(
+            target,
+            quote: quote,
+            initialContent: initialContent,
+            forceFullEditor: true,
+          ),
+        );
+      },
+      child: child,
+    );
     child = QuoteNavigationScope(
       topicId: widget.topicId,
       onJump: _jumpToPostInTopic,
@@ -3586,6 +3791,17 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     return child;
   }
 
+  void _replyWithAiImage(String imageMarkdown) {
+    if (!mounted) return;
+    unawaited(
+      _handleReply(
+        null,
+        initialContent: '$imageMarkdown\n',
+        forceFullEditor: true,
+      ),
+    );
+  }
+
   void _showAiAssistantSheet(TopicDetail detail) {
     _isAiSheetOpen = true;
     // 在 modal 外部获取状态栏高度，因为 showModalBottomSheet 会清零 padding.top
@@ -3606,16 +3822,7 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
         onReplyToTopic: (imageMarkdown) {
           // 关闭 AI Sheet（预览页已在内部自行关闭）
           Navigator.pop(sheetContext);
-          // 打开回复框，预填上传后的图片 markdown
-          showReplySheet(
-            context: context,
-            topicId: widget.topicId,
-            categoryId: detail.categoryId,
-            initialContent: '$imageMarkdown\n',
-            topicTitle: detail.title,
-            isPrivateMessageTopic: detail.isPrivateMessage,
-            isPmWithNonHumanUser: detail.pmWithNonHumanUser,
-          );
+          _replyWithAiImage(imageMarkdown);
         },
       ),
     ).then((_) => _isAiSheetOpen = false);
@@ -3701,12 +3908,27 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
       );
     } else if (detail != null) {
       // 正常内容构建 (保持原有逻辑，但简化提取)
-      content = _buildPostListContent(
-        context,
-        detail,
-        notifier,
-        isLoggedIn,
-        railMode: railMode,
+      content = ShareSelectionScope(
+        topicId: widget.topicId,
+        selection: _selectingForShare ? _shareSelection : null,
+        onStart: _sharePostAsImage,
+        blocked: ref.read(preferencesProvider).normalizedBlockedUsernames,
+        child: CalendarPostScope(
+          detail: detail,
+          onJump: _jumpToPostInTopic,
+          onEdit: isLoggedIn ? _handleEdit : null,
+          onReply: isLoggedIn && detail.canCreatePost
+              ? (content) => _handleReply(null, initialContent: content, forceFullEditor: true)
+              : null,
+          onSaved: notifier.updatePost,
+          child: _buildPostListContent(
+            context,
+            detail,
+            notifier,
+            isLoggedIn,
+            railMode: railMode,
+          ),
+        ),
       );
     }
 
@@ -3730,7 +3952,23 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
                 bottom: TopicBottomBarMetrics.occupiedHeight(context),
               );
             },
-            child: content,
+            child: SelectionViewportInsetsScope(
+              insetsBuilder: () {
+                if (!mounted || detail == null || isSearchMode) {
+                  return EdgeInsets.zero;
+                }
+                if (_dockedComposer.isOpen) {
+                  return EdgeInsets.only(bottom: _dockedInset.value);
+                }
+                if (!railMode && _controller.showBottomBarNotifier.value) {
+                  return EdgeInsets.only(
+                    bottom: TopicBottomBarMetrics.occupiedHeight(context),
+                  );
+                }
+                return EdgeInsets.zero;
+              },
+              child: content,
+            ),
           ),
           builder: (context, load, child) => Stack(
             fit: StackFit.expand,
@@ -3891,7 +4129,9 @@ class _TopicDetailPageState extends ConsumerState<TopicDetailPage>
     // TOC 提取:签名守卫,重复调度零成本;post-frame 避免 build 期
     // notifyListeners。用过滤后 detail —— 段映射与滚动目标都基于它。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _tocController.updateTopic(detail);
+      if (!mounted) return;
+      _tocController.updateTopic(detail);
+      if (posts.isNotEmpty) _recordVisit(detail);
     });
     // read 而非 watch：sessionState 只用于合成 readPostNumbers 推给 controller,
     // 不驱动任何 UI(未读圆点由 PostItem 内部细粒度 Consumer 自行监听)。

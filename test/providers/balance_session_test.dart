@@ -7,19 +7,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/models/cdk_user_info.dart';
 import 'package:fluxdo/models/ldc_user_info.dart';
 import 'package:fluxdo/models/user.dart';
+import 'package:fluxdo/modules/metaverse/builtin/linux_do_balance_services.dart';
+import 'package:fluxdo/modules/metaverse/metaverse_link_router.dart';
 import 'package:fluxdo/providers/cdk_providers.dart';
 import 'package:fluxdo/providers/core_providers.dart';
 import 'package:fluxdo/providers/ldc_providers.dart';
-import 'package:fluxdo/services/account_manager.dart';
+import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/services/cdk_oauth_service.dart';
 import 'package:fluxdo/services/ldc_oauth_service.dart';
 import 'package:fluxdo/services/network/exceptions/api_exception.dart';
 import 'package:fluxdo/services/network/exceptions/oauth_exception.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-// 本 fork 的余额缓存与启用开关按账号作用域存储；上游种子仍写旧的全局键，
-// notifier 首次 build 时会迁移到作用域键，这里统一按作用域键断言。
-String _scoped(String key) => AccountManager.accountScopedKey(key, 'alice');
 
 const _userInfo = <String, dynamic>{
   'id': 1,
@@ -43,13 +42,23 @@ const _userInfo = <String, dynamic>{
 };
 
 class _CurrentUser extends CurrentUserNotifier {
+  User? initialUser = User(id: 1, username: 'alice', trustLevel: 2);
   @override
-  User? build() => User(id: 1, username: 'alice', trustLevel: 2);
+  User? build() => initialUser;
+
+  void signOut() {
+    state = const AsyncValue.data(null);
+  }
 }
 
 class _LdcService extends LdcOAuthService {
   _LdcService(this.load) : super(dio: Dio());
   final Future<Map<String, dynamic>> Function() load;
+  bool authorizeResult = true;
+  @override
+  Future<bool> authorize(BuildContext context) async => authorizeResult;
+  @override
+  Future<void> logout() async {}
   @override
   Future<LdcUserInfo?> getUserInfo({String? expectedUsername}) async {
     expect(expectedUsername, 'alice');
@@ -63,6 +72,11 @@ class _LdcService extends LdcOAuthService {
 class _CdkService extends CdkOAuthService {
   _CdkService(this.load) : super(dio: Dio());
   final Future<Map<String, dynamic>> Function() load;
+  bool authorizeResult = true;
+  @override
+  Future<bool> authorize(BuildContext context) async => authorizeResult;
+  @override
+  Future<void> logout() async {}
   @override
   Future<CdkUserInfo?> getUserInfo({String? expectedUsername}) async {
     expect(expectedUsername, 'alice');
@@ -94,6 +108,7 @@ void main() {
         container = ProviderContainer(
           retry: (_, _) => null,
           overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
             currentUserProvider.overrideWith(_CurrentUser.new),
             ldcOAuthServiceProvider.overrideWithValue(
               _LdcService(() => load()),
@@ -126,7 +141,7 @@ void main() {
         load = () async => throw challenge();
         await expectLater(read(), throwsA(isA<DioException>()));
         expect(OAuthErrorPolicy.isCfChallenge(current().error), isTrue);
-        expect(prefs.getString(_scoped(cacheKey)), isNotNull);
+        expect(prefs.getString(cacheKey), isNotNull);
       });
 
       test('刷新遇到 CF 保留旧数据与缓存，同时暴露验证错误', () async {
@@ -136,7 +151,7 @@ void main() {
         await refresh();
         expect(OAuthErrorPolicy.isCfChallenge(current().error), isTrue);
         expect(current().value, same(previous));
-        expect(prefs.getString(_scoped(cacheKey)), isNotNull);
+        expect(prefs.getString(cacheKey), isNotNull);
       });
 
       test('确认授权过期才清除余额缓存', () async {
@@ -172,7 +187,7 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(current().value, isNull);
         expect(current().hasError, isFalse);
-        expect(prefs.getString(_scoped(cacheKey)), isNull);
+        expect(prefs.getString(cacheKey), isNull);
       });
 
       test('停用服务后，晚到的刷新响应不能恢复余额或写回缓存', () async {
@@ -195,8 +210,223 @@ void main() {
         await refreshing;
         expect(current().value, isNull);
         expect(current().hasError, isFalse);
-        expect(prefs.getString(_scoped(cacheKey)), isNull);
-        expect(prefs.getBool(_scoped('${name}_enabled')), isFalse);
+        expect(prefs.getString(cacheKey), isNull);
+        expect(prefs.getBool('${name}_enabled'), isFalse);
+      });
+
+      testWidgets('重新授权后用户信息仍报过期时抛出异常，不误报成功', (tester) async {
+        await initialize();
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+        load = () async => throw OAuthExpiredException(serviceName: name);
+        await expectLater(
+          service.reauthorize(capturedContext, container),
+          throwsA(isA<OAuthExpiredException>()),
+        );
+      });
+
+      testWidgets('重新授权后遇到安全验证或断网时透传失败，且断网仍保留旧余额', (tester) async {
+        await initialize();
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+
+        // 1. 先加载出有效余额，再让重新授权后的查询断网：卡片保留旧余额，但 reauthorize 不得误报成功
+        final previous = await read();
+        load = () async => throw DioException.connectionError(
+              requestOptions: RequestOptions(path: '/api/v1/oauth/user-info'),
+              reason: 'offline',
+            );
+        await expectLater(
+          service.reauthorize(capturedContext, container),
+          throwsA(isA<DioException>()),
+        );
+        expect(current().value, same(previous));
+
+        // 2. 从已过期态发起重新授权，回调后查询要求 Cloudflare 安全验证：透传挑战异常而非返回成功
+        load = () async => throw OAuthExpiredException(serviceName: name);
+        await refresh();
+        expect(current().error, isA<OAuthExpiredException>());
+
+        load = () async => throw challenge();
+        await expectLater(
+          service.reauthorize(capturedContext, container),
+          throwsA(predicate<Object>(OAuthErrorPolicy.isCfChallenge)),
+        );
+        expect(OAuthErrorPolicy.isCfChallenge(current().error), isTrue);
+      });
+
+      testWidgets('首次开启服务失败后自动回滚启用开关且不接管业务链接', (tester) async {
+        SharedPreferences.setMockInitialValues({'${name}_enabled': false});
+        prefs = await SharedPreferences.getInstance();
+        load = () async => throw OAuthExpiredException(serviceName: name);
+        container = ProviderContainer(
+          retry: (_, _) => null,
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            currentUserProvider.overrideWith(_CurrentUser.new),
+            ldcOAuthServiceProvider.overrideWithValue(
+              _LdcService(() => load()),
+            ),
+            cdkOAuthServiceProvider.overrideWithValue(
+              _CdkService(() => load()),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+
+        expect(service.isEnabled(container), isFalse);
+        await expectLater(
+          service.enable(capturedContext, container),
+          throwsA(isA<OAuthExpiredException>()),
+        );
+        expect(service.isEnabled(container), isFalse);
+        expect(prefs.getBool('${name}_enabled'), isFalse);
+        if (!isLdc) {
+          expect(
+            matchMetaverseLink(
+              container,
+              Uri.parse('https://cdk.linux.do/receive/demo'),
+            ),
+            isNull,
+          );
+        }
+      });
+
+      testWidgets('重新授权查询尚未完成时停用服务，返回 false 且不误报成功', (tester) async {
+        await initialize();
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+
+        final entered = Completer<void>();
+        final pending = Completer<Map<String, dynamic>>();
+        load = () {
+          entered.complete();
+          return pending.future;
+        };
+
+        final reauthorizing = service.reauthorize(capturedContext, container);
+        await entered.future;
+        await service.disable(container);
+        pending.complete(_userInfo);
+
+        expect(await reauthorizing, isFalse);
+        expect(service.isEnabled(container), isFalse);
+        expect(current().value, isNull);
+        expect(current().hasError, isFalse);
+      });
+
+      testWidgets('首次开启授权返回时若论坛主账号已退出，零业务请求报错并回滚开关', (tester) async {
+        SharedPreferences.setMockInitialValues({'${name}_enabled': false});
+        prefs = await SharedPreferences.getInstance();
+        var userInfoRequests = 0;
+        final userNotifier = _CurrentUser();
+        late _LdcService ldcService;
+        late _CdkService cdkService;
+        ldcService = _LdcService(() async {
+          userInfoRequests++;
+          return _userInfo;
+        });
+        cdkService = _CdkService(() async {
+          userInfoRequests++;
+          return _userInfo;
+        });
+        container = ProviderContainer(
+          retry: (_, _) => null,
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            currentUserProvider.overrideWith(() => userNotifier),
+            ldcOAuthServiceProvider.overrideWithValue(ldcService),
+            cdkOAuthServiceProvider.overrideWithValue(cdkService),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        // 先读取一次确保 currentUserProvider 初始化，然后在授权期间模拟退出主账号
+        await container.read(currentUserProvider.future);
+        userNotifier.signOut();
+
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+
+        await expectLater(
+          service.enable(capturedContext, container),
+          throwsA(isA<OAuthExpiredException>()),
+        );
+        expect(userInfoRequests, 0);
+        expect(service.isEnabled(container), isFalse);
+        expect(prefs.getBool('${name}_enabled'), isFalse);
+        if (!isLdc) {
+          expect(
+            matchMetaverseLink(
+              container,
+              Uri.parse('https://cdk.linux.do/receive/demo'),
+            ),
+            isNull,
+          );
+        }
       });
     });
   }

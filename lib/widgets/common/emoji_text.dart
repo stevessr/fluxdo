@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'styled_emoji_image.dart';
 import '../../services/emoji_handler.dart';
 import '../../services/discourse_cache_manager.dart';
+import 'scroll_image_loader.dart';
 
 /// 轻量级 Emoji 文本组件
 ///
@@ -239,10 +240,11 @@ class EmojiImage extends StatelessWidget {
       width: size,
       height: size,
       fit: BoxFit.contain,
-      frameBuilder: placeholder == null
-          ? null
-          : (_, child, frame, synchronous) =>
-                synchronous || frame != null ? child : fallback,
+      frameBuilder: (context, child, frame, synchronous) {
+        if (synchronous || frame != null) return child;
+        ScrollImageLoader.pending(context);
+        return placeholder ?? child;
+      },
       errorBuilder: (_, _, _) => fallback,
     );
   }

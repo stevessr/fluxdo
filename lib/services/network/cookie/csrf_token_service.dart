@@ -21,6 +21,26 @@ class CsrfTokenService {
   Future<void> _storageTail = Future<void>.value();
 
   String? _csrfToken;
+  int _mutationVersion = 0;
+  bool _hasExplicitMutation = false;
+  bool _initialized = false;
+
+  @visibleForTesting
+  bool get isInitializedForTesting => _initialized;
+
+  @visibleForTesting
+  Future<String?> Function()? debugReadTokenOverride;
+
+  @visibleForTesting
+  void resetForTesting() {
+    _mutationVersion++;
+    _hasExplicitMutation = false;
+    _initialized = false;
+    _csrfToken = null;
+    _lastFailureAt = null;
+    _activeCsrfRequest = null;
+    debugReadTokenOverride = null;
+  }
 
   /// SecureStorage 跨调用不保证完成顺序。CSRF 的 set/clear/reset 都排进同一
   /// 队列，这样 reset 可以只同步清内存、把持久化删除留在后台，而不会出现
@@ -69,11 +89,22 @@ class CsrfTokenService {
   /// 上次刷新失败时刻(诊断用)。
   DateTime? get lastFailureAt => _lastFailureAt;
 
-  /// 初始化：从本地存储恢复 CSRF token
+  /// 初始化：从本地存储恢复 CSRF token（内存已有显式写入/清空时直接以内存为准）
   Future<void> init() async {
+    if (_hasExplicitMutation) {
+      _initialized = true;
+      return;
+    }
+    final version = _mutationVersion;
     // 若进程内已经有排队的 set/clear，先等它们落稳再读，避免读回旧值。
     await _storageTail;
-    final raw = await _storage.read(key: _csrfTokenKey);
+    final reader = debugReadTokenOverride;
+    final raw = reader != null
+        ? await reader()
+        : await _storage.read(key: _csrfTokenKey);
+    _initialized = true;
+    // 读取期间若已写入新 token 或执行清空/登出，禁止旧持久化值反向覆写。
+    if (_hasExplicitMutation || version != _mutationVersion) return;
     if (raw != null && raw.isNotEmpty) {
       _csrfToken = raw;
     }
@@ -81,6 +112,8 @@ class CsrfTokenService {
 
   void setCsrfToken(String? token) {
     if (token == null || token.isEmpty) return;
+    _mutationVersion++;
+    _hasExplicitMutation = true;
     _csrfToken = token;
     // 持久化是尽力而为:内存里的 token 已经可用,落盘只为跨进程复用。
     // 所有写删经 _storageTail 保序，因此可安全留在后台，不阻塞业务请求。
@@ -94,6 +127,8 @@ class CsrfTokenService {
 
   /// 清空 CSRF token（BAD CSRF 时调用，下次 POST 前会自动刷新）
   void clearCsrfToken() {
+    _mutationVersion++;
+    _hasExplicitMutation = true;
     _csrfToken = null;
     // BAD CSRF 说明业务请求已到达服务端(非 CF 拦截),放行下一次刷新
     _lastFailureAt = null;
@@ -224,6 +259,8 @@ class CsrfTokenService {
 
   /// 重置（登出/切换账号时调用）。
   Future<void> reset() async {
+    _mutationVersion++;
+    _hasExplicitMutation = false;
     CsrfSessionTrace.clear();
     _csrfToken = null;
     _lastFailureAt = null;

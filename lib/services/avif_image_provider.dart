@@ -1,15 +1,14 @@
 import 'dart:async';
 import 'dart:ui' as ui;
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter_avif/flutter_avif.dart' as fa;
-
 import '../l10n/s.dart';
 import '../utils/scroll_busy_signal.dart';
 import 'android_avif_decoder.dart';
 import 'avif_fast_bridge.dart';
 import 'blob_image_cache.dart';
+import 'download_request_queue.dart' show DownloadPriority;
 
 /// 限制并发 AVIF 解码数(thumbnail batch 场景)。
 ///
@@ -18,7 +17,22 @@ import 'blob_image_cache.dart';
 /// 大图)已经在 loadImage 内 bypass 这个 semaphore。
 final _avifDecodeSemaphore = _Semaphore(8);
 final _pendingThumbnailTasks = <String, Future<void>>{};
+const _kMaxKnownThumbnailKeys = 2048;
 final _knownThumbnailKeys = <String>{};
+
+bool _hasKnownThumbnailKey(String key) {
+  if (!_knownThumbnailKeys.remove(key)) return false;
+  _knownThumbnailKeys.add(key);
+  return true;
+}
+
+void _rememberKnownThumbnailKey(String key) {
+  _knownThumbnailKeys.remove(key);
+  _knownThumbnailKeys.add(key);
+  while (_knownThumbnailKeys.length > _kMaxKnownThumbnailKeys) {
+    _knownThumbnailKeys.remove(_knownThumbnailKeys.first);
+  }
+}
 
 /// MultiFrameAvifCodec 的 key 序列(Rust 端 decoder 注册表按 key 索引)。
 int _avifCodecKeySeq = 0;
@@ -94,10 +108,7 @@ Future<ui.Codec?> _tryPlatformAvifCodec(Uint8List bytes, {int? maxDim}) async {
 bool _looksAnimatedAvif(Uint8List bytes) {
   if (bytes.length < 16) return false;
   // offset 4..8 应为 'ftyp'
-  if (bytes[4] != 0x66 ||
-      bytes[5] != 0x74 ||
-      bytes[6] != 0x79 ||
-      bytes[7] != 0x70) {
+  if (bytes[4] != 0x66 || bytes[5] != 0x74 || bytes[6] != 0x79 || bytes[7] != 0x70) {
     return false;
   }
   bool isAnimBrand(int o) {
@@ -107,8 +118,7 @@ bool _looksAnimatedAvif(Uint8List bytes) {
 
   if (isAnimBrand(8)) return true; // major brand
   // compatible brands:16..ftyp box 末尾,4 字节一个
-  final boxSize =
-      (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  final boxSize = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
   final end = boxSize.clamp(16, bytes.length);
   for (var o = 16; o + 4 <= end; o += 4) {
     if (isAnimBrand(o)) return true;
@@ -151,6 +161,10 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
   /// 需要原图的场景显式传更大值或 null(不限制)。
   final int? maxDimension;
 
+  /// 仅影响完整图片的解码调度，不参与缓存键。
+  final Future<void>? decodeAfter;
+  final DownloadPriority priority;
+
   const AvifImageProvider(
     this.url, {
     this.scale = 1.0,
@@ -158,6 +172,8 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
     this.singleFrame = false,
     this.targetSize,
     this.maxDimension = 2048,
+    this.decodeAfter,
+    this.priority = DownloadPriority.normal,
   });
 
   static bool isAvifUrl(String url) {
@@ -183,7 +199,7 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
     if (!isAvifUrl(url)) return;
 
     final thumbKey = _thumbnailCacheKey(url, targetSize);
-    if (_knownThumbnailKeys.contains(thumbKey)) return;
+    if (_hasKnownThumbnailKey(thumbKey)) return;
 
     final cachedBytes = await _readCachedThumbnailBytes(thumbKey);
     if (cachedBytes != null) return;
@@ -246,12 +262,15 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
   /// protobuf 解析 + 双重拷贝,且带 decode-time 降采样),桥不可用
   /// (理论上只有 web)才落官方 `MultiFrameAvifCodec`。
   static Future<fa.AvifCodec> _createCodec(AvifImageProvider key) async {
-    final bytes = await BlobImageCache.fetch(key.bucket, key.url);
+    final bytes = await BlobImageCache.fetch(
+      key.bucket,
+      key.url,
+      priority: key.priority,
+    );
+    if (key.decodeAfter != null) await key.decodeAfter;
     if (!_avifPlatformCodecUnavailable && !_looksAnimatedAvif(bytes)) {
-      final platformCodec = await _tryPlatformAvifCodec(
-        bytes,
-        maxDim: key.maxDimension,
-      );
+      final platformCodec =
+          await _tryPlatformAvifCodec(bytes, maxDim: key.maxDimension);
       if (platformCodec != null) {
         return _PlatformAvifCodec(platformCodec);
       }
@@ -373,26 +392,117 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
     return ImageInfo(image: displayImage, scale: key.scale);
   }
 
-  static Future<Uint8List?> _readCachedThumbnailBytes(String thumbKey) async {
+  static Future<Uint8List?> _readCachedThumbnailBytes(
+    String thumbKey,
+  ) async {
     final bytes = await BlobImageCache.read(
       BlobImageCache.stickerThumbBucket,
       thumbKey,
     );
     if (bytes == null) return null;
-    _knownThumbnailKeys.add(thumbKey);
+    _rememberKnownThumbnailKey(thumbKey);
     return bytes;
   }
 
   static Future<ImageInfo> _decodeThumbnailBytes(
     Uint8List bytes,
-    double scale,
-  ) async {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-    final codec = await ui.instantiateImageCodecFromBuffer(buffer);
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    return ImageInfo(image: frame.image, scale: scale);
+    double scale, {
+    Future<ui.ImmutableBuffer> Function(Uint8List bytes)? bufferLoader,
+    Future<ui.ImageDescriptor> Function(ui.ImmutableBuffer buffer)?
+    descriptorLoader,
+    Future<ui.Codec> Function(ui.ImageDescriptor descriptor)? codecInstantiator,
+    void Function(ui.ImmutableBuffer buffer)? onBufferCreated,
+    void Function(ui.ImageDescriptor descriptor)? onDescriptorCreated,
+    void Function(ui.Codec codec)? onCodecCreated,
+  }) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      buffer = await (bufferLoader ?? ui.ImmutableBuffer.fromUint8List)(bytes);
+      onBufferCreated?.call(buffer);
+      // 不使用 instantiateImageCodecFromBuffer：其在成功路径会内部释放 buffer，
+      // 而在畸形字节导致 ImageDescriptor.encoded 抛错时位于 try 外反而泄漏 buffer；
+      // 改为显式持有并按序释放 buffer / descriptor / codec，确保所有分支均不漏且不重释。
+      descriptor = await (descriptorLoader ?? ui.ImageDescriptor.encoded)(
+        buffer,
+      );
+      onDescriptorCreated?.call(descriptor);
+      buffer.dispose();
+      buffer = null;
+      codec = await (codecInstantiator ?? (d) => d.instantiateCodec())(
+        descriptor,
+      );
+      onCodecCreated?.call(codec);
+      final frame = await codec.getNextFrame();
+      return ImageInfo(image: frame.image, scale: scale);
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
   }
+
+  @visibleForTesting
+  static Future<ImageInfo> debugDecodeThumbnailBytes(
+    Uint8List bytes, {
+    double scale = 1.0,
+    Future<ui.ImmutableBuffer> Function(Uint8List bytes)? bufferLoader,
+    Future<ui.ImageDescriptor> Function(ui.ImmutableBuffer buffer)?
+    descriptorLoader,
+    Future<ui.Codec> Function(ui.ImageDescriptor descriptor)? codecInstantiator,
+    void Function(ui.ImmutableBuffer buffer)? onBufferCreated,
+    void Function(ui.ImageDescriptor descriptor)? onDescriptorCreated,
+    void Function(ui.Codec codec)? onCodecCreated,
+  }) => _decodeThumbnailBytes(
+    bytes,
+    scale,
+    bufferLoader: bufferLoader,
+    descriptorLoader: descriptorLoader,
+    codecInstantiator: codecInstantiator,
+    onBufferCreated: onBufferCreated,
+    onDescriptorCreated: onDescriptorCreated,
+    onCodecCreated: onCodecCreated,
+  );
+
+  @visibleForTesting
+  static const int maxKnownThumbnailKeys = _kMaxKnownThumbnailKeys;
+
+  @visibleForTesting
+  static void debugRememberKnownThumbnailKey(String key) =>
+      _rememberKnownThumbnailKey(key);
+
+  @visibleForTesting
+  static bool debugHasKnownThumbnailKey(String key) =>
+      _hasKnownThumbnailKey(key);
+
+  @visibleForTesting
+  static int get debugKnownThumbnailKeyCount => _knownThumbnailKeys.length;
+
+  @visibleForTesting
+  static void debugClearKnownThumbnailKeys() => _knownThumbnailKeys.clear();
+
+  @visibleForTesting
+  static ImageStreamCompleter debugCreateAnimatedCompleter({
+    required Future<fa.AvifCodec> Function() codecFactory,
+    double scale = 1.0,
+    bool singleFrame = false,
+    int? maxDimension,
+    Future<ui.Image> Function(ui.Image src, int maxDim)? resizeImage,
+    VoidCallback? onError,
+  }) => _AvifAnimatedImageStreamCompleter(
+    codecFactory: codecFactory,
+    scale: scale,
+    singleFrame: singleFrame,
+    maxDimension: maxDimension,
+    resizeImage: resizeImage,
+    onError: onError,
+  );
+
+  @visibleForTesting
+  static bool debugHasActiveAnimationTimer(ImageStreamCompleter completer) =>
+      completer is _AvifAnimatedImageStreamCompleter &&
+      completer._timer != null;
 
   static Future<void> _warmThumbnail({
     required String bucket,
@@ -408,7 +518,7 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
         targetSize: targetSize,
       );
       await _cacheThumbnail(thumbKey, displayImage);
-      _knownThumbnailKeys.add(thumbKey);
+      _rememberKnownThumbnailKey(thumbKey);
     } finally {
       displayImage?.dispose();
     }
@@ -435,9 +545,11 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
     }
 
     if (srcImage.width > targetSize || srcImage.height > targetSize) {
-      final resized = await _resize(srcImage, targetSize);
-      srcImage.dispose();
-      return resized;
+      try {
+        return await _resize(srcImage, targetSize);
+      } finally {
+        srcImage.dispose();
+      }
     }
     return srcImage;
   }
@@ -475,9 +587,11 @@ class AvifImageProvider extends ImageProvider<AvifImageProvider> {
       ui.Paint()..filterQuality = ui.FilterQuality.low,
     );
     final pic = recorder.endRecording();
-    final result = await pic.toImage(w, h);
-    pic.dispose();
-    return result;
+    try {
+      return await pic.toImage(w, h);
+    } finally {
+      pic.dispose();
+    }
   }
 
   // ==================== 完整解码路径 ====================
@@ -619,11 +733,14 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
     required this.scale,
     this.singleFrame = false,
     this.maxDimension,
+    Future<ui.Image> Function(ui.Image src, int maxDim)? resizeImage,
     VoidCallback? onError,
-  }) : _codecFactory = codecFactory,
-       _onError = onError;
+  })  : _codecFactory = codecFactory,
+        _resizeImage = resizeImage ?? AvifImageProvider._resize,
+        _onError = onError;
 
   final Future<fa.AvifCodec> Function() _codecFactory;
+  final Future<ui.Image> Function(ui.Image src, int maxDim) _resizeImage;
   final double scale;
 
   /// 只播第一帧(provider 的 singleFrame 且无 targetSize 的场景)。
@@ -636,7 +753,8 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
   final VoidCallback? _onError;
 
   fa.AvifCodec? _codec;
-  bool _starting = false;
+  /// 按代际追踪正在启动的 codec 工厂，避免快速暂停再恢复时被旧代际挂起中的工厂阻塞启动。
+  int? _startingGeneration;
   Timer? _timer;
 
   /// 是否已交付过至少一帧。滚动冻结只拦**后续帧**:首帧要放行,否则
@@ -676,31 +794,45 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
     }
   }
 
+  String _decodeErrorContext() {
+    try {
+      return S.current.common_decodeAvif;
+    } catch (_) {
+      return 'decode avif';
+    }
+  }
+
   Future<void> _start() async {
-    if (_codec != null || _starting) return;
-    _starting = true;
+    final gen = _generation;
+    if (_codec != null || _startingGeneration == gen) return;
+    _startingGeneration = gen;
     // 新解码器从第 0 帧解起(暂停前交付的旧帧序号作废)
     _frameIndex = -1;
-    final gen = _generation;
     try {
       final codec = await _codecFactory();
       if (gen != _generation || !hasListeners) {
-        // 等待初始化期间监听已撤销(预览关闭)
+        // 等待初始化期间监听已撤销或已切至新代际
         codec.dispose();
         return;
       }
       _codec = codec;
       _frameCount = codec.frameCount;
+      if (_startingGeneration == gen) {
+        _startingGeneration = null;
+      }
       await _decodeAndEmitNext();
     } catch (error, stack) {
+      if (gen != _generation) return;
       _onError?.call();
       reportError(
-        context: ErrorDescription(S.current.common_decodeAvif),
+        context: ErrorDescription(_decodeErrorContext()),
         exception: error,
         stack: stack,
       );
     } finally {
-      _starting = false;
+      if (_startingGeneration == gen) {
+        _startingGeneration = null;
+      }
     }
   }
 
@@ -728,24 +860,38 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
       if (gen != _generation) return; // 已暂停,decoder 已释放,静默退出
       _onError?.call();
       reportError(
-        context: ErrorDescription(S.current.common_decodeAvif),
+        context: ErrorDescription(_decodeErrorContext()),
         exception: error,
         stack: stack,
       );
       return;
     }
-    if (gen != _generation || !hasListeners) {
+    if (gen != _generation || !hasListeners || !identical(_codec, codec)) {
       frame.image.dispose();
       return;
     }
 
-    // 超限帧缩到上限再交付:防原图级帧全尺寸上传纹理独占 raster
+    // 超限帧缩到上限再交付:防原图级帧全尺寸上传纹理独占 raster；
+    // 无论缩放成功或异常，都确保源 frame.image 在 finally 中释放。
     var image = frame.image;
     final cap = maxDimension;
     if (cap != null && (image.width > cap || image.height > cap)) {
-      final resized = await AvifImageProvider._resize(image, cap);
-      image.dispose();
-      if (gen != _generation || !hasListeners) {
+      final ui.Image resized;
+      try {
+        resized = await _resizeImage(image, cap);
+      } catch (error, stack) {
+        if (gen != _generation) return;
+        _onError?.call();
+        reportError(
+          context: ErrorDescription(_decodeErrorContext()),
+          exception: error,
+          stack: stack,
+        );
+        return;
+      } finally {
+        image.dispose();
+      }
+      if (gen != _generation || !hasListeners || !identical(_codec, codec)) {
         resized.dispose();
         return;
       }
@@ -759,10 +905,17 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
     setImage(ImageInfo(image: image, scale: scale));
     _hasEmittedFrame = true;
 
+    // setImage 会同步回调监听者；若最后一个监听者在首帧回调中立即退订
+    // （例如 TickerMode 已关闭时视图收到首帧后同步暂停流），_pause() 已释放
+    // _codec 并递增 _generation，此处必须立即返回，避免重复 dispose codec 或继续排定时器。
+    if (gen != _generation || !hasListeners || !identical(_codec, codec)) {
+      return;
+    }
+
     if (singleFrame || codec.frameCount <= 1) {
       // 静态图 / 单帧:不会再要帧,立即释放 Rust 端 decoder
-      codec.dispose();
       _codec = null;
+      codec.dispose();
       return;
     }
     final delay = frame.duration.inMilliseconds > 0
@@ -776,8 +929,10 @@ class _AvifAnimatedImageStreamCompleter extends ImageStreamCompleter
     _timer?.cancel();
     _timer = null;
     _generation++;
-    _codec?.dispose();
+    _startingGeneration = null;
+    final codec = _codec;
     _codec = null;
+    codec?.dispose();
   }
 }
 

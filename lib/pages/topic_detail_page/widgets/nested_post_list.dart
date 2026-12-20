@@ -22,6 +22,9 @@ import '../../../utils/blocked_user_filter.dart';
 import '../../../utils/responsive.dart';
 import '../../../widgets/nested/nested_post_card.dart';
 import '../../../widgets/post/post_item/post_item.dart';
+import '../../../widgets/post/post_reply.dart';
+import '../../../widgets/post/post_typography.dart';
+import '../../../widgets/share/share_post_selection.dart';
 import 'topic_detail_header.dart';
 import 'shared_issue_button.dart';
 import 'topic_more_topics.dart';
@@ -77,7 +80,7 @@ class NestedPostList extends ConsumerStatefulWidget {
   final void Function(PendingPost pending)? onWithdrawPendingPost;
   final void Function(PendingPost pending)? onWithdrawAndEditPendingPost;
   final VoidCallback? onShowMembers;
-  final void Function(Post? replyToPost, {String? initialContent}) onReply;
+  final TopicPostReply onReply;
   final void Function(Post post) onEdit;
   final void Function(int postId) onRefreshPost;
   final void Function(int postNumber) onJumpToPost;
@@ -685,14 +688,16 @@ class _NestedPostListState extends ConsumerState<NestedPostList> {
             child: PostItem(
               post: opPost,
               topicId: widget.topicId,
+              onShareAsImage: ShareSelectionScope.entry(
+                context,
+                widget.topicId,
+                opPost,
+              ),
               categoryId: widget.detail.categoryId,
               isTopicOwner: true,
               topicHasAcceptedAnswer: widget.detail.hasAcceptedAnswer,
               acceptedAnswers: widget.detail.acceptedAnswers,
-              onReply: widget.isLoggedIn
-                  ? ({initialContent}) =>
-                        widget.onReply(null, initialContent: initialContent)
-                  : null,
+              onReply: widget.isLoggedIn ? widget.onReply.forPost(null) : null,
               onMentionUser: widget.isLoggedIn
                   ? (u) => widget.onReply(null, initialContent: '@$u ')
                   : null,
@@ -877,15 +882,18 @@ class _NestedPostListState extends ConsumerState<NestedPostList> {
         },
         child: Stack(
           children: [
-            PositionedStreamList(
-              key: _viewport.viewportKey,
-              scrollController: widget.scrollController,
-              listController: _listController,
-              positionKey: (widget.topicId, contextMode, ns.sort),
-              initialIndex: null,
-              cacheExtent: Responsive.isMobile(context) ? 300 : 500,
-              itemKeys: rows.map((row) => row.key).toList(),
-              itemBuilder: (context, index) => rows[index].builder(context),
+            PostTypographyScope(
+              horizontalInsets: PostTypography.horizontalPadding * 2,
+              child: PositionedStreamList(
+                key: _viewport.viewportKey,
+                scrollController: widget.scrollController,
+                listController: _listController,
+                positionKey: (widget.topicId, contextMode, ns.sort),
+                initialIndex: null,
+                cacheExtent: Responsive.isMobile(context) ? 300 : 500,
+                itemKeys: rows.map((row) => row.key).toList(),
+                itemBuilder: (context, index) => rows[index].builder(context),
+              ),
             ),
             if (_restoring)
               const Positioned(

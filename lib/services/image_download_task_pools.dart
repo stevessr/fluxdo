@@ -5,11 +5,20 @@ enum DownloadChannel {
   /// 小图（头像和 emoji，动图头像另设组内上限）。
   small,
 
+  /// 头像（静态）。
+  avatar,
+
+  /// 动图头像。
+  avatarAnimation,
+
   /// 正文图片、原图和外部图片。
   content,
 
   /// 可能批量预取的大型贴纸原文件。
   sticker,
+
+  /// 贴纸缩略图。
+  stickerThumb,
 }
 
 /// URL 域名与内容类型共同决定下载池，避免 CDN 大图/贴纸阻塞主站图片。
@@ -61,13 +70,19 @@ class ImageDownloadTaskPools {
   DownloadRequestQueue queueFor(Uri url, DownloadChannel channel) {
     if (isMainDomain(url)) {
       return switch (channel) {
-        DownloadChannel.small => _mainSmall,
+        DownloadChannel.small ||
+        DownloadChannel.avatar ||
+        DownloadChannel.avatarAnimation ||
+        DownloadChannel.stickerThumb => _mainSmall,
         DownloadChannel.content => _mainContent,
         DownloadChannel.sticker => _mainSticker,
       };
     }
     return switch (channel) {
-      DownloadChannel.small => _small,
+      DownloadChannel.small ||
+      DownloadChannel.avatar ||
+      DownloadChannel.avatarAnimation ||
+      DownloadChannel.stickerThumb => _small,
       DownloadChannel.content => _content,
       DownloadChannel.sticker => _sticker,
     };

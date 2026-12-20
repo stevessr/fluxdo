@@ -3,8 +3,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'tool_workspace.dart';
+
 void main() {
-  final projectRoot = Directory.current;
   final flutterPackage =
       ((jsonDecode(File('.dart_tool/package_config.json').readAsStringSync())
                   as Map)['packages']
@@ -104,10 +105,10 @@ pub extern "C" fn clang_parseTranslationUnit2() {}
     workspace = await Directory.systemTemp.createTemp(
       'fluxdo_android_prep_test_',
     );
+    copyToolScripts(workspace);
     for (final path in [
-      'tool',
       'android',
-      'core/net_core',
+      'core',
       'bin',
       'sdk/cmake/3.22.1/bin',
     ]) {
@@ -115,14 +116,6 @@ pub extern "C" fn clang_parseTranslationUnit2() {}
     }
     ndk = Directory('${workspace.path}/sdk/ndk/28.2.13676358')
       ..createSync(recursive: true);
-    for (final name in [
-      'project_tasks.dart',
-      '_workspace_cli.dart',
-      'flutter_sdk_patch.dart',
-    ]) {
-      File('${projectRoot.path}/tool/$name')
-          .copySync('${workspace.path}/tool/$name');
-    }
     File('${workspace.path}/tool/project_prep.dart')
         .writeAsStringSync('void main() {}');
     File('${workspace.path}/android/local.properties').writeAsStringSync(
@@ -142,7 +135,7 @@ void main(List<String> args) {
     jsonEncode({'args': args, 'environment': Platform.environment}) + '\n',
     mode: FileMode.append,
   );
-  final output = File('target/aarch64-linux-android/release/libfluxdo_net.so');
+  final output = File('target/aarch64-linux-android/release/libfluxdo_core.so');
   output.parent.createSync(recursive: true);
   output.writeAsStringSync('test native library');
 }
@@ -239,13 +232,15 @@ void main(List<String> args) {
     if (Platform.isWindows) {
       expect(cargoEnvironment['CMAKE_GENERATOR'], 'Ninja');
     }
-    expect((call['args'] as List).take(8).toList(), [
+    expect((call['args'] as List).take(10).toList(), [
       'ndk',
       '-t',
       'arm64-v8a',
       '--platform',
       '28',
       'build',
+      '-p',
+      'fluxdo_core',
       '--release',
       '--lib',
     ]);
@@ -278,7 +273,7 @@ void main(List<String> args) {
     }
     expect(
       File(
-        '${workspace.path}/android/app/src/main/jniLibs/arm64-v8a/libfluxdo_net.so',
+        '${workspace.path}/android/app/src/main/jniLibs/arm64-v8a/libfluxdo_core.so',
       ).readAsStringSync(),
       'test native library',
     );
@@ -292,7 +287,7 @@ void main(List<String> args) {
     expect(second.exitCode, 0, reason: '${second.stdout}\n${second.stderr}');
     expect(callsFile.readAsLinesSync(), hasLength(1));
     expect(probes.readAsStringSync(), initialProbes);
-    expect(second.stdout, contains('Android 网络核心产物已是最新状态'));
+    expect(second.stdout, contains('Android 原生核心产物已是最新状态'));
   });
 
   test('preserves an explicit NDK and CMake generator', () async {

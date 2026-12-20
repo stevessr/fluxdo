@@ -68,8 +68,29 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
   final GlyphPrebaker _glyphBaker = GlyphPrebaker(
     shouldDefer: () => isIdleTaskUserInteracting,
   );
+  // 记录尚在 _glyphBaker 异步待烤队列里的布局,避免段落释放前出现悬空绘制
+  final Set<TopicCardLayout> _queuedLayouts = {};
 
   Object? _lastSignature;
+
+  @override
+  void initState() {
+    super.initState();
+    TopicCardLayout.addBeforeParagraphDisposeListener(
+      _onLayoutBeforeParagraphDispose,
+    );
+  }
+
+  void _onLayoutBeforeParagraphDispose(TopicCardLayout layout) {
+    if (_glyphBaker.pendingCount == 0) {
+      _queuedLayouts.clear();
+      return;
+    }
+    if (_queuedLayouts.contains(layout)) {
+      _glyphBaker.clear();
+      _queuedLayouts.clear();
+    }
+  }
 
   static const int _budgetMicros = 4000;
 
@@ -96,12 +117,14 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
       _pendingWarmUp?.cancel();
       _pendingWarmUp = null;
       _glyphBaker.clear();
+      _queuedLayouts.clear();
     } else if (notification is ScrollUpdateNotification &&
         notification.dragDetails != null) {
       if (ctx != null) _activeScrolls.add(ctx);
       _pendingWarmUp?.cancel();
       _pendingWarmUp = null;
       _glyphBaker.clear();
+      _queuedLayouts.clear();
     } else if (notification is ScrollEndNotification) {
       if (ctx != null) _activeScrolls.remove(ctx);
       if (!_isScrolling &&
@@ -116,8 +139,13 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
 
   @override
   Widget build(BuildContext context) {
-    if (kUsePaintedTopicCard && widget.signature != _lastSignature) {
-      _lastSignature = widget.signature;
+    // 首个窗口尺寸到达前，扣除卡片边距会得到负宽度。尺寸恢复后，
+    // 即使列表数据没变也要重新开始预热。
+    final signature = MediaQuery.maybeSizeOf(context)?.isEmpty == true
+        ? null
+        : widget.signature;
+    if (kUsePaintedTopicCard && signature != _lastSignature) {
+      _lastSignature = signature;
       _restart();
     }
     return NotificationListener<ScrollNotification>(
@@ -131,6 +159,10 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
     _generation++;
     _pendingWarmUp?.cancel();
     _pendingWarmUp = null;
+    TopicCardLayout.removeBeforeParagraphDisposeListener(
+      _onLayoutBeforeParagraphDispose,
+    );
+    _queuedLayouts.clear();
     _glyphBaker.dispose();
     _activeScrolls.clear();
     super.dispose();
@@ -140,6 +172,7 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
     _pendingWarmUp?.cancel();
     _pendingWarmUp = null;
     _glyphBaker.clear();
+    _queuedLayouts.clear();
     final generation = ++_generation;
     _warmIndex = 0;
     if (widget.items.isEmpty || _isScrolling) return;
@@ -147,6 +180,7 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
   }
 
   void _scheduleStep(int generation) {
+    if (_lastSignature == null) return;
     bool canceled() => !mounted || generation != _generation || _isScrolling;
 
     void step() {
@@ -192,8 +226,11 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
   /// 全局字形图集（glyph atlas）对应的物理像素缩放桶。
   void _bakeGlyphs(List<TopicCardLayout> layouts) {
     if (layouts.isEmpty || !mounted) return;
+    final activeLayouts = <TopicCardLayout>[];
     final paragraphs = <ui.Paragraph>[];
     for (final l in layouts) {
+      if (l.isDisposed) continue;
+      activeLayouts.add(l);
       for (final p in [
         l.band,
         l.title,
@@ -223,6 +260,11 @@ class _CardPrewarmScopeState<T> extends State<CardPrewarmScope<T>> {
       paragraphs,
       devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
     );
+    if (_glyphBaker.pendingCount > 0) {
+      _queuedLayouts.addAll(activeLayouts);
+    } else {
+      _queuedLayouts.clear();
+    }
   }
 }
 

@@ -11,22 +11,124 @@ import '../utils/pagination_helper.dart';
 import 'bookmark_sync_controller.dart';
 import 'bookmarks_repository.dart';
 import 'core_providers.dart';
+import 'recently_viewed_topics_provider.dart' show browsingAccount;
 import 'theme_provider.dart';
+
+export 'recently_viewed_topics_provider.dart';
 
 final bookmarksPageLoaderProvider = Provider<BookmarkPageLoader>((ref) {
   final service = ref.read(discourseServiceProvider);
   return (page, limit) => service.getUserBookmarks(page: page, limit: limit);
 });
 
-/// 当前账号 username，作为本地书签缓存的隔离键；抽出来便于测试注入。
+/// 断网启动且缺 `current_user_cache` 时（`currentUserProvider` 为 `AsyncError` 且无缓存用户），
+/// 在当前 [AuthSession] 世代仍有效且存在本地登录凭证时回退读取安全存储的用户名；
+/// 明确登出（`AsyncData(null)`）绝不走此回退，严格返回 null。
+Future<String?> _resolveOfflineLocalUsername(Ref ref) async {
+  final authGeneration = AuthSession().generation;
+  final service = ref.read(discourseServiceProvider);
+  try {
+    final hasLocalSession =
+        service.isAuthenticated || await service.isLoggedIn();
+    if (!ref.mounted ||
+        !AuthSession().isValid(authGeneration) ||
+        !hasLocalSession) {
+      return null;
+    }
+    final localUsername = await service.getUsername();
+    if (!ref.mounted || !AuthSession().isValid(authGeneration)) {
+      return null;
+    }
+    final latest = ref.read(currentUserProvider);
+    if (latest.hasValue && latest.value == null) {
+      return null;
+    }
+    return (localUsername != null && localUsername.isNotEmpty)
+        ? localUsername
+        : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 当前账号 username，作为本地书签/收藏等缓存的隔离键。
+///
+/// 派生自 [currentUserProvider]：
+/// - 首值加载中通过 `ref.listen` + 落定标记等待首次解析，既避免无监听仅 `await .future` 时被依赖
+///   变化标脏而挂起，又保证首值落定后切号/登出能同步 0-microtask 立即失效；
+/// - 首值已落定时通过精准 `.select` 监听身份字段，同账号非身份字段（未读数/头像/状态）变化不重建；
+/// - 资料加载失败且无本地缓存用户（`AsyncError` 且 `value == null`）时，若本地凭证与当前
+///   [AuthSession] 有效则回退本地用户名，防止离线启动将已登录账号误映射到 `default`；
+///   明确登出（`AsyncData(null)`）严格返回 null。
 final currentUsernameProvider = FutureProvider<String?>((ref) async {
-  // 这里是本地缓存的身份边界，不能通过 getUsername() 回退到可能尚未
-  // 清掉的全局 preload；切换/guest 窗口必须立即得到 null。
-  final generation = AuthSession().generation;
-  final username = await ref
-      .read(discourseServiceProvider)
-      .getCurrentUsername();
-  return AuthSession().isValid(generation) ? username : null;
+  final current = ref.read(currentUserProvider);
+  if (!current.hasValue && !current.hasError) {
+    // 仅在首次等待 currentUserProvider 初始加载期间抑制 invalidateSelf；
+    // 一旦首值落定或转入离线本地凭据读取，后续明确登出或切号均立即触发失效解阻。
+    var invalidateOnChange = false;
+    ref.listen(
+      currentUserProvider.select(
+        (value) => (
+          hasValue: value.hasValue,
+          hasError: !value.hasValue && value.hasError,
+          username: value.value?.username,
+        ),
+      ),
+      (_, _) {
+        if (invalidateOnChange) {
+          ref.invalidateSelf();
+        }
+      },
+    );
+    try {
+      final user = await ref.read(currentUserProvider.future);
+      if (!ref.mounted) return null;
+      final latest = ref.read(currentUserProvider);
+      invalidateOnChange = true;
+      final username = latest.hasValue
+          ? latest.value?.username
+          : user?.username;
+      return (username != null && username.isNotEmpty) ? username : null;
+    } catch (_) {
+      if (!ref.mounted) return null;
+      final latest = ref.read(currentUserProvider);
+      invalidateOnChange = true;
+      if (latest.hasValue) {
+        final fallback = latest.value?.username;
+        return (fallback != null && fallback.isNotEmpty) ? fallback : null;
+      }
+      if (!latest.hasError) {
+        ref.invalidateSelf();
+        return null;
+      }
+      final offline = await _resolveOfflineLocalUsername(ref);
+      if (!ref.mounted) return null;
+      final afterOffline = ref.read(currentUserProvider);
+      if (afterOffline.hasValue) {
+        final username = afterOffline.value?.username;
+        return (username != null && username.isNotEmpty) ? username : null;
+      }
+      return offline;
+    }
+  }
+
+  final selected = ref.watch(
+    currentUserProvider.select(
+      (value) => (
+        hasValue: value.hasValue,
+        hasError: !value.hasValue && value.hasError,
+        username: value.value?.username,
+      ),
+    ),
+  );
+  if (selected.hasValue) {
+    final username = selected.username;
+    return (username != null && username.isNotEmpty) ? username : null;
+  }
+  if (selected.hasError) {
+    return _resolveOfflineLocalUsername(ref);
+  }
+  return null;
 });
 
 /// 删除书签后的本地缓存写穿透(全入口统一收口):
@@ -63,32 +165,27 @@ final _topicPaginationHelper = PaginationHelpers.forTopics<Topic>(
 /// 浏览历史 Notifier (支持分页)
 class BrowsingHistoryNotifier extends AsyncNotifier<List<Topic>>
     with PagedAsyncNotifierMixin<Topic> {
-  @override
-  Future<List<Topic>> build() async {
-    resetPagingState();
+  Future<PagedPage<Topic>> _loadFirstPage() async {
     final service = ref.read(discourseServiceProvider);
     final response = await service.getBrowsingHistory(page: 0);
-
     final result = _topicPaginationHelper.processRefresh(
       PaginationResult(items: response.topics, moreUrl: response.moreTopicsUrl),
     );
-    return completePagedRefresh(PagedPage.fromPagination(result));
+    return PagedPage.fromPagination(result);
   }
 
-  Future<void> refresh() async {
-    await runPagedRefresh(() async {
-      final service = ref.read(discourseServiceProvider);
-      final response = await service.getBrowsingHistory(page: 0);
-
-      final result = _topicPaginationHelper.processRefresh(
-        PaginationResult(
-          items: response.topics,
-          moreUrl: response.moreTopicsUrl,
-        ),
-      );
-      return PagedPage.fromPagination(result);
-    });
+  @override
+  Future<List<Topic>> build() async {
+    final request = ref;
+    final signedIn = ref.watch(browsingAccount) != null;
+    resetPagingState(hasMore: signedIn);
+    if (!signedIn) return const [];
+    final result = await _loadFirstPage();
+    if (!request.mounted) return const [];
+    return completePagedRefresh(result);
   }
+
+  Future<void> refresh() => runPagedRefresh(_loadFirstPage);
 
   Future<void> loadMore() async {
     await runPagedLoadMore((currentList, nextPage) async {
@@ -136,6 +233,7 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
   bool _isLoadMoreFailed = false;
   bool _hasMoreRemote = true;
   int _nextRemotePage = 1;
+  int _buildGeneration = 0;
   StreamSubscription<void>? _repoSubscription;
 
   /// 本地首屏缓存的 id 顺序（用于快速秒开与编辑写穿）。
@@ -156,11 +254,32 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
   /// 上一次 [loadMore] 是否失败。
   bool get isLoadMoreFailed => _isLoadMoreFailed;
 
+  void _cancelRepoSubscription() {
+    final subscription = _repoSubscription;
+    _repoSubscription = null;
+    if (subscription != null) {
+      unawaited(subscription.cancel());
+    }
+  }
+
   @override
   Future<List<Topic>> build() async {
+    final gen = ++_buildGeneration;
+    _cancelRepoSubscription();
+    ref.onDispose(() {
+      if (_buildGeneration == gen) {
+        _buildGeneration++;
+      }
+      _cancelRepoSubscription();
+    });
+
     _repo = ref.read(bookmarksRepositoryProvider);
     final username = await ref.read(currentUsernameProvider.future);
+    if (!ref.mounted || gen != _buildGeneration) {
+      return const <Topic>[];
+    }
     if (username == null) {
+      _accountId = null;
       _hasMoreRemote = false;
       return const <Topic>[];
     }
@@ -173,29 +292,33 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
     _isLoadMoreFailed = false;
 
     _repoSubscription = _repo.watch().listen((_) {
-      if (!ref.mounted) return;
-      unawaited(_refreshFirstPageFromRepository());
-    });
-    ref.onDispose(() {
-      _repoSubscription?.cancel();
+      if (!ref.mounted || gen != _buildGeneration) return;
+      unawaited(_refreshFirstPageFromRepository(gen));
     });
 
-    _orderedIds = await _repo.idsOrderedByUpdated(username);
+    final orderedIds = await _repo.idsOrderedByUpdated(username);
+    if (!ref.mounted || gen != _buildGeneration) {
+      return const <Topic>[];
+    }
+    _orderedIds = orderedIds;
 
     // 仅轻刷首屏第 0 页（不再后台全量翻页对账）
     unawaited(
       ref.read(bookmarkSyncControllerProvider.notifier).ensureFreshness(),
     );
 
-    return _hydrateFirstPage(username);
+    return _hydrateFirstPage(username, gen);
   }
 
-  Future<List<Topic>> _hydrateFirstPage(String accountId) async {
+  Future<List<Topic>> _hydrateFirstPage(String accountId, int gen) async {
     final take = _orderedIds.length < _pageSize
         ? _orderedIds.length
         : _pageSize;
     final ids = _orderedIds.sublist(0, take);
     final records = await _repo.readByIds(accountId, ids);
+    if (!ref.mounted || gen != _buildGeneration) {
+      return const <Topic>[];
+    }
     final list = records.map((r) => r.topic).toList(growable: false);
     if (list.isNotEmpty && list.length < _pageSize) {
       _hasMoreRemote = false;
@@ -203,18 +326,18 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
     return list;
   }
 
-  Future<void> _refreshFirstPageFromRepository() async {
+  Future<void> _refreshFirstPageFromRepository(int gen) async {
     final accountId = _accountId;
     if (accountId == null) return;
     final newIds = await _repo.idsOrderedByUpdated(accountId);
-    if (!ref.mounted) return;
+    if (!ref.mounted || gen != _buildGeneration) return;
     _orderedIds = newIds;
     final take = _orderedIds.length < _pageSize
         ? _orderedIds.length
         : _pageSize;
     final ids = _orderedIds.sublist(0, take);
     final records = await _repo.readByIds(accountId, ids);
-    if (!ref.mounted) return;
+    if (!ref.mounted || gen != _buildGeneration) return;
     final firstPage = records.map((r) => r.topic).toList(growable: false);
     final current = state.value ?? const <Topic>[];
     if (_nextRemotePage <= 1 || current.length <= _pageSize) {
@@ -244,6 +367,7 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
     final accountId = _accountId;
     if (accountId == null) return;
     if (_isLoadingMore || !_hasMoreRemote) return;
+    final gen = _buildGeneration;
 
     _isLoadingMore = true;
     _isLoadMoreFailed = false;
@@ -251,7 +375,7 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
     try {
       final loader = ref.read(bookmarksPageLoaderProvider);
       final response = await loader(_nextRemotePage, _pageSize);
-      if (!ref.mounted) return;
+      if (!ref.mounted || gen != _buildGeneration) return;
 
       final current = state.value ?? const <Topic>[];
       final seenKeys = {for (final t in current) bookmarkTopicIdentity(t)};
@@ -276,11 +400,14 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
         );
       }
     } catch (_) {
+      if (!ref.mounted || gen != _buildGeneration) return;
       _isLoadMoreFailed = true;
       _emit();
     } finally {
-      _isLoadingMore = false;
-      _emit();
+      if (ref.mounted && gen == _buildGeneration) {
+        _isLoadingMore = false;
+        _emit();
+      }
     }
   }
 
@@ -299,15 +426,20 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
   }) async {
     if (_isLoadingAll || !_hasMoreRemote) return;
     if (_accountId == null) return;
+    final gen = _buildGeneration;
     _isLoadingAll = true;
     _cancelLoadAllRequested = false;
     _isLoadMoreFailed = false;
     _emit();
 
     try {
-      while (ref.mounted && _hasMoreRemote && !_cancelLoadAllRequested) {
+      while (ref.mounted &&
+          gen == _buildGeneration &&
+          _hasMoreRemote &&
+          !_cancelLoadAllRequested) {
         await loadMore();
         if (!ref.mounted ||
+            gen != _buildGeneration ||
             !_hasMoreRemote ||
             _cancelLoadAllRequested ||
             _isLoadMoreFailed) {
@@ -318,9 +450,11 @@ class BookmarksNotifier extends AsyncNotifier<List<Topic>> {
         }
       }
     } finally {
-      _isLoadingAll = false;
-      _cancelLoadAllRequested = false;
-      if (ref.mounted) _emit();
+      if (gen == _buildGeneration) {
+        _isLoadingAll = false;
+        _cancelLoadAllRequested = false;
+        if (ref.mounted) _emit();
+      }
     }
   }
 
@@ -449,6 +583,7 @@ class MyTopicsNotifier extends AsyncNotifier<List<Topic>>
     resetPagingState();
     final service = ref.read(discourseServiceProvider);
     final response = await service.getUserCreatedTopics(page: 0);
+    if (!ref.mounted) return const <Topic>[];
 
     final result = _topicPaginationHelper.processRefresh(
       PaginationResult(items: response.topics, moreUrl: response.moreTopicsUrl),
@@ -514,6 +649,7 @@ abstract class PrivateMessagesNotifier extends AsyncNotifier<List<Topic>>
   Future<List<Topic>> build() async {
     resetPagingState();
     final response = await fetch(0);
+    if (!ref.mounted) return const <Topic>[];
 
     final result = _topicPaginationHelper.processRefresh(
       PaginationResult(items: response.topics, moreUrl: response.moreTopicsUrl),
@@ -680,6 +816,7 @@ class OfficialBookmarkViewPrefsNotifier
     final cached = _accountId;
     if (cached != null && cached.isNotEmpty) return cached;
     final name = await ref.read(currentUsernameProvider.future);
+    if (!ref.mounted) return null;
     _accountId = name;
     return name;
   }
@@ -706,6 +843,7 @@ class OfficialBookmarkViewPrefsNotifier
     state = state.copyWith(pinnedBookmarkIds: frozen);
 
     final accountId = await _resolveAccountId();
+    if (!ref.mounted) return pinnedNow;
     if (accountId != null && accountId.isNotEmpty) {
       await ref.read(sharedPreferencesProvider).setStringList(
         '$_kPinnedPrefix$accountId',
@@ -723,6 +861,7 @@ class OfficialBookmarkViewPrefsNotifier
     );
     state = state.copyWith(pinnedBookmarkIds: next);
     final accountId = await _resolveAccountId();
+    if (!ref.mounted) return;
     if (accountId != null && accountId.isNotEmpty) {
       await ref.read(sharedPreferencesProvider).setStringList(
         '$_kPinnedPrefix$accountId',

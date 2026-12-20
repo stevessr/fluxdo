@@ -16,6 +16,7 @@ import 'package:m3e_ui/m3e_ui.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_shortcuts.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_close_confirmation.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_switch_fade.dart';
+import 'package:fluxdo/widgets/markdown_editor/composer_target.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_workbench.dart';
 import 'package:fluxdo/widgets/markdown_editor/composer_view_mode_switcher.dart';
 import 'package:fluxdo/widgets/markdown_editor/markdown_editor.dart';
@@ -84,9 +85,30 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
   final _titleController = TextEditingController();
   final _contentController = TextEditingController();
-  final _contentFocusNode = FocusNode();
+  late final Listenable _popScopeListenable = Listenable.merge([
+    _titleController,
+    _contentController,
+  ]);
+  // 双模编辑器标题与正文均各自持有独立 FocusNode：
+  // 切换瞬间新节点从 false→true 触发焦点回调打开 IME 连接，无缝顶替保活客户端。
+  final _richTitleFocusNode = FocusNode(debugLabel: 'EditTopicRichTitleFocus');
+  final _sourceTitleFocusNode = FocusNode(
+    debugLabel: 'EditTopicSourceTitleFocus',
+  );
+  final _richFocusNode = FocusNode(debugLabel: 'EditTopicRichFocus');
+  final _sourceFocusNode = FocusNode(debugLabel: 'EditTopicSourceFocus');
+  FocusNode get _contentFocusNode =>
+      (ref.read(preferencesProvider).useRichComposer && !_richFallback)
+      ? _richFocusNode
+      : _sourceFocusNode;
   final _editorKey = GlobalKey<MarkdownEditorState>();
   final _richKey = GlobalKey<RichComposerEditorState>();
+  final _switchTransition = ComposerSwitchTransitionController();
+  double? _pendingSwitchScrollFraction;
+  double? _pendingSwitchHeldKeyboardHeight;
+  bool _pendingFocusAfterSwitch = false;
+  bool _pendingTitleFocusAfterSwitch = false;
+  int? _pendingSwitchToken;
 
   Category? _selectedCategory;
   List<String> _selectedTags = [];
@@ -262,11 +284,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
   @override
   void dispose() {
+    _switchTransition.dispose();
     _chrome.dispose();
     _titleController.dispose();
     _titleController.removeListener(_updateTitleLength);
     _contentController.dispose();
-    _contentFocusNode.dispose();
+    _richTitleFocusNode.dispose();
+    _sourceTitleFocusNode.dispose();
+    _richFocusNode.dispose();
+    _sourceFocusNode.dispose();
     super.dispose();
   }
 
@@ -312,26 +338,90 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
         : ComposerViewMode.source;
   }
 
+  bool get _hasPendingUploads =>
+      (_editorKey.currentState?.hasPendingUploads ?? false) ||
+      (_richKey.currentState?.hasPendingUploads ?? false);
+
   void _setViewMode(ComposerViewMode next) {
     if (next == _viewMode) return;
     if (next == ComposerViewMode.preview) {
       _togglePreview();
       return;
     }
-    final hadFocus = _contentFocusNode.hasFocus;
+    final currentEditorMode =
+        (ref.read(preferencesProvider).useRichComposer && !_richFallback)
+        ? ComposerViewMode.rich
+        : ComposerViewMode.source;
+    final switchingEditor = next != currentEditorMode;
+    if (switchingEditor && _hasPendingUploads) {
+      ToastService.showInfo(context.l10n.editorUploads_pendingSwitchMode);
+      return;
+    }
+    final hadFocus = _richFocusNode.hasFocus || _sourceFocusNode.hasFocus;
+    final hadTitleFocus =
+        _richTitleFocusNode.hasFocus || _sourceTitleFocusNode.hasFocus;
     if (!_flushRichContent()) return;
     _editorKey.currentState?.closeEmojiPanel();
     _richKey.currentState?.closeEmojiPanel();
-    _contentFocusNode.unfocus();
+    final waitingRich = switchingEditor && next == ComposerViewMode.rich;
+    if (switchingEditor) {
+      _pendingSwitchScrollFraction = currentEditorMode == ComposerViewMode.rich
+          ? _richKey.currentState?.scrollFraction
+          : _editorKey.currentState?.scrollFraction;
+      final currentKeyboard = MediaQuery.viewInsetsOf(context).bottom;
+      final keepKeyboardAlive =
+          !PlatformUtils.isDesktop &&
+          (hadFocus || hadTitleFocus) &&
+          currentKeyboard > 0;
+      _pendingSwitchHeldKeyboardHeight = keepKeyboardAlive
+          ? currentKeyboard
+          : null;
+      _pendingFocusAfterSwitch = hadFocus;
+      _pendingTitleFocusAfterSwitch = hadTitleFocus;
+      if (!_showPreview) {
+        _pendingSwitchToken = _switchTransition.captureBeforeSwitch(
+          waitForReady: waitingRich,
+          keepKeyboardAlive: keepKeyboardAlive,
+        );
+      } else {
+        _pendingSwitchToken = null;
+        _switchTransition.cancelPending();
+      }
+    }
     setState(() {
       _showPreview = false;
       _pendingRichSwitch = next == ComposerViewMode.rich;
       _richFallback = next == ComposerViewMode.source;
     });
-    if (hadFocus) {
+    if ((hadFocus || hadTitleFocus) && !waitingRich) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _contentFocusNode.requestFocus();
+        if (!mounted) return;
+        final restoreBody = _pendingFocusAfterSwitch;
+        final restoreTitle = _pendingTitleFocusAfterSwitch;
+        _pendingFocusAfterSwitch = false;
+        _pendingTitleFocusAfterSwitch = false;
+        if (restoreTitle && !_sourceTitleFocusNode.hasFocus) {
+          _sourceTitleFocusNode.requestFocus();
+        } else if (restoreBody && !_sourceFocusNode.hasFocus) {
+          _sourceFocusNode.requestFocus();
+        }
       });
+    }
+  }
+
+  void _handleRichEditorReady() {
+    final token = _pendingSwitchToken;
+    _pendingSwitchToken = null;
+    _switchTransition.markReady(token);
+    final restoreBody = _pendingFocusAfterSwitch;
+    final restoreTitle = _pendingTitleFocusAfterSwitch;
+    _pendingFocusAfterSwitch = false;
+    _pendingTitleFocusAfterSwitch = false;
+    if (!mounted) return;
+    if (restoreTitle && !_richTitleFocusNode.hasFocus) {
+      _richTitleFocusNode.requestFocus();
+    } else if (restoreBody && !_richFocusNode.hasFocus) {
+      _richFocusNode.requestFocus();
     }
   }
 
@@ -340,6 +430,8 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
   void _togglePreview() {
     final leaving = _showPreview;
     if (!leaving) {
+      _switchTransition.cancelPending();
+      _pendingSwitchToken = null;
       _previewHadFocus = _contentFocusNode.hasFocus;
       if (!_flushRichContent()) return;
       _editorKey.currentState?.closeEmojiPanel();
@@ -387,8 +479,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
   }
 
   Future<void> _submitChecked() async {
-    if ((_editorKey.currentState?.hasPendingUploads ?? false) ||
-        (_richKey.currentState?.hasPendingUploads ?? false)) {
+    if (_hasPendingUploads) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(UploadTaskLabels.of(context).pendingSubmit)),
       );
@@ -398,7 +489,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     // 富文本模式:镜像 debounce 窗口内提交也不丢内容,先强制序列化
     if (!_flushRichContent()) return;
     final approved = ComposerSubmissionSnapshot(_submissionValues());
-    if (!_formKey.currentState!.validate()) {
+    if (_formKey.currentState?.validate() != true) {
       // 预览模式下验证错误不可见，切回编辑模式并提示
       if (_showPreview) {
         _togglePreview();
@@ -421,6 +512,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
             isPrivateMessage: _isPrivateMessage,
             isPmWithNonHumanUser: widget.topicDetail.pmWithNonHumanUser,
           );
+      if (!mounted || _closePending || _allowClose) return;
       final contentText = _contentController.text.trim();
       if (contentText.isEmpty) {
         if (_showPreview) _togglePreview();
@@ -583,8 +675,18 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
       canTagTopics,
       tagsAsync,
     );
-    final page = PopScope(
-      canPop: _allowClose && !_showEmojiPanel,
+    final richActive =
+        _canEditContent &&
+        ref.watch(preferencesProvider).useRichComposer &&
+        !_richFallback &&
+        !_showPreview;
+    final page = ReactivePopScope<dynamic>(
+      listenable: _popScopeListenable,
+      // 非富文本且无未保存改动时同步放行，支持 Android 预测式返回；
+      // 标题/正文一有变化同帧同步翻回 false，杜绝未保存修改丢失。
+      canPop: () =>
+          (_allowClose || (!richActive && !_hasUnsavedChanges)) &&
+          !_showEmojiPanel,
       onPopInvokedWithResult: (bool didPop, dynamic result) async {
         if (didPop) return;
         if (!_showEmojiPanel) {
@@ -740,13 +842,15 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
     }
 
     // 标题输入(编辑分支 header 与无权限分支共用)
-    Widget buildTitleField() {
+    Widget buildTitleField({FocusNode? titleFocusNode}) {
       // 标题字数提示悬浮在输入框右下角(与正文同一套做法):
       // 不占布局空间,标题为空或已达标时完全不出现
       return Stack(
         children: [
           TextFormField(
             controller: _titleController,
+            focusNode: titleFocusNode,
+            autofocus: _pendingTitleFocusAfterSwitch,
             enabled: _canEditMetadata,
             decoration: InputDecoration(
               hintText: context.l10n.createTopic_titleHint,
@@ -862,7 +966,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
 
     // 滚动头部(编辑分支):透明 AppBar 避让 + 标题。写作流只留
     // 标题+正文,分类/标签/字数在底部 ComposerMetaBar 常驻
-    Widget buildComposerHeader() {
+    Widget buildComposerHeader({required FocusNode titleFocusNode}) {
       // 首屏让出顶栏;渐隐遮罩只在内容滚到栏下时出现
       final topInset = _topChromeInset;
       return ComposerReadingPadding(
@@ -870,7 +974,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
           top: topInset + ComposerChromeScope.contentGap,
           bottom: 16,
         ),
-        child: buildTitleField(),
+        child: buildTitleField(titleFocusNode: titleFocusNode),
       );
     }
 
@@ -923,6 +1027,13 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                 editor: Form(
                   key: _formKey,
                   child: ComposerSwitchFade(
+                    target: ComposerTarget(
+                      titleController: _titleController,
+                      topicId: widget.topicDetail.id,
+                      topic: widget.topicDetail,
+                      canHostEvent: true,
+                    ),
+                    controller: _switchTransition,
                     child:
                         (ref.watch(preferencesProvider).useRichComposer &&
                             !_richFallback)
@@ -930,9 +1041,17 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                               ? const SizedBox.shrink()
                               : RichComposerEditor(
                                   key: _richKey,
+                                  autofocus: !_pendingTitleFocusAfterSwitch,
+                                  initialScrollFraction:
+                                      _pendingSwitchScrollFraction,
+                                  initialHeldKeyboardHeight:
+                                      _pendingSwitchHeldKeyboardHeight,
+                                  onReady: _handleRichEditorReady,
                                   onSwitchToSource: () =>
                                       _setViewMode(ComposerViewMode.source),
-                                  header: buildComposerHeader(),
+                                  header: buildComposerHeader(
+                                    titleFocusNode: _richTitleFocusNode,
+                                  ),
                                   metaBar: PlatformUtils.isDesktop
                                       ? null
                                       : buildMetaBar(),
@@ -941,7 +1060,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                                     minimumLength: _minContentLength,
                                   ),
                                   controller: _contentController,
-                                  focusNode: _contentFocusNode,
+                                  focusNode: _richFocusNode,
                                   hintText:
                                       context.l10n.createTopic_contentHint,
                                   emojiPanelHeight: 350,
@@ -957,9 +1076,30 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                                       ),
                                   onFallbackToPlain: () {
                                     if (!mounted) return;
+                                    final token = _pendingSwitchToken;
+                                    _pendingSwitchToken = null;
+                                    _switchTransition.markReady(token);
+                                    final restoreFocus =
+                                        _pendingFocusAfterSwitch;
+                                    final restoreTitle =
+                                        _pendingTitleFocusAfterSwitch;
+                                    _pendingFocusAfterSwitch = false;
+                                    _pendingTitleFocusAfterSwitch = false;
                                     final notify = _pendingRichSwitch;
                                     _pendingRichSwitch = false;
                                     setState(() => _richFallback = true);
+                                    if (restoreTitle || restoreFocus) {
+                                      WidgetsBinding.instance
+                                          .addPostFrameCallback((_) {
+                                            if (!mounted) return;
+                                            if (restoreTitle) {
+                                              _sourceTitleFocusNode
+                                                  .requestFocus();
+                                            } else {
+                                              _sourceFocusNode.requestFocus();
+                                            }
+                                          });
+                                    }
                                     if (notify) {
                                       ToastService.showInfo(
                                         S.current.composer_richSwitchFailed,
@@ -970,11 +1110,19 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                                 ))
                         : MarkdownEditor(
                             key: _editorKey,
+                            autofocus:
+                                _pendingFocusAfterSwitch &&
+                                !_pendingTitleFocusAfterSwitch,
+                            initialScrollFraction: _pendingSwitchScrollFraction,
+                            initialHeldKeyboardHeight:
+                                _pendingSwitchHeldKeyboardHeight,
                             onSwitchToRich:
                                 ref.watch(preferencesProvider).useRichComposer
                                 ? () => _setViewMode(ComposerViewMode.rich)
                                 : null,
-                            header: buildComposerHeader(),
+                            header: buildComposerHeader(
+                              titleFocusNode: _sourceTitleFocusNode,
+                            ),
                             metaBar: PlatformUtils.isDesktop
                                 ? null
                                 : buildMetaBar(),
@@ -983,7 +1131,7 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                               minimumLength: _minContentLength,
                             ),
                             controller: _contentController,
-                            focusNode: _contentFocusNode,
+                            focusNode: _sourceFocusNode,
                             hintText: context.l10n.createTopic_contentHint,
                             expands: true,
                             emojiPanelHeight: 350,
@@ -1049,17 +1197,25 @@ class _EditTopicPageState extends ConsumerState<EditTopicPage> {
                         else
                           MarkdownBody(
                             data: _contentController.text,
-                            onImageScaleChanged: (image, scale) {
-                              final next = applyImageScaleToRaw(
-                                _contentController.text,
-                                image,
-                                scale,
-                              );
-                              if (next != null) {
-                                _contentController.text = next;
-                                setState(() {});
-                              }
-                            },
+                            calendarController: ref.read(preferencesProvider).useRichComposer && !_richFallback
+                                ? null
+                                : _contentController,
+                            // 富文本通过图片菜单修改尺寸；直接改 raw 会使语义镜像失效。
+                            onImageScaleChanged:
+                                ref.read(preferencesProvider).useRichComposer &&
+                                    !_richFallback
+                                ? null
+                                : (image, scale) {
+                                    final next = applyImageScaleToRaw(
+                                      _contentController.text,
+                                      image,
+                                      scale,
+                                    );
+                                    if (next != null) {
+                                      _contentController.text = next;
+                                      setState(() {});
+                                    }
+                                  },
                           ),
                       ],
                     ),

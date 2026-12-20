@@ -8,6 +8,7 @@ import '../utils/time_utils.dart';
 import '../utils/url_helper.dart';
 import '../utils/bookmark_name_utils.dart';
 import 'pending_post.dart';
+import 'post_calendar.dart';
 import 'user.dart';
 import 'topic_timeline_lookup.dart';
 
@@ -988,6 +989,8 @@ class Post {
     return (sig == null || sig.isEmpty) ? null : sig;
   }
 
+  final PostCalendar? calendar;
+
   // Policy 插件（discourse-policy）：
   // 当前用户能否接受/撤销；接受/撤销状态；已/未接受用户摘要列表与计数。
   final bool policyAccepted;
@@ -1095,6 +1098,7 @@ class Post {
     this.canBoost = false,
     this.signatureCooked,
     this.userSignature,
+    this.calendar,
     this.policyAccepted = false,
     this.policyRevoked = false,
     this.policyCanAccept = false,
@@ -1250,6 +1254,7 @@ class Post {
                   as Map<String, dynamic>?)?['signature_cooked']
               as String?,
       userSignature: json['user_signature'] as String?,
+      calendar: PostCalendar.fromPost(json),
       policyAccepted: json['policy_accepted'] as bool? ?? false,
       policyRevoked: json['policy_revoked'] as bool? ?? false,
       policyCanAccept: json['policy_can_accept'] as bool? ?? false,
@@ -1326,6 +1331,7 @@ class Post {
       other is Post &&
           id == other.id &&
           cooked == other.cooked &&
+          calendar == other.calendar &&
           likeCount == other.likeCount &&
           replyCount == other.replyCount &&
           bookmarked == other.bookmarked &&
@@ -1461,6 +1467,7 @@ class Post {
     String? signatureCooked,
     String? userSignature,
     bool clearCurrentUserReaction = false,
+    PostCalendar? calendar,
     bool? policyAccepted,
     bool? policyRevoked,
     bool? policyCanAccept,
@@ -1563,6 +1570,7 @@ class Post {
       canBoost: canBoost ?? this.canBoost,
       signatureCooked: signatureCooked ?? this.signatureCooked,
       userSignature: userSignature ?? this.userSignature,
+      calendar: calendar ?? this.calendar,
       policyAccepted: policyAccepted ?? this.policyAccepted,
       policyRevoked: policyRevoked ?? this.policyRevoked,
       policyCanAccept: policyCanAccept ?? this.policyCanAccept,
@@ -2107,6 +2115,8 @@ class TopicDetail {
   /// stream 位置 → 日期的稀疏查找表，进度与时间线据此显示任意位置的日期
   final TopicTimelineLookup timelineLookup;
   final int highestPostNumber; // 最高帖子编号（含小动作楼层，标记未读回退用）
+  /// 服务端生成 TopicView 快照前记录的 `/topic/:id` 频道位点，用于无缝衔接 MessageBus
+  final int? messageBusLastId;
   final int slowModeSeconds;
   final TopicTimer? topicTimer;
   final int visibilityReasonId;
@@ -2247,6 +2257,7 @@ class TopicDetail {
     this.lastReadPostId,
     this.timelineLookup = TopicTimelineLookup.empty,
     this.highestPostNumber = 0,
+    this.messageBusLastId,
     this.slowModeSeconds = 0,
     this.topicTimer,
     this.visibilityReasonId = 99,
@@ -2463,6 +2474,7 @@ class TopicDetail {
         DateTime.now(),
       ),
       highestPostNumber: json['highest_post_number'] as int? ?? 0,
+      messageBusLastId: (json['message_bus_last_id'] as num?)?.toInt(),
       slowModeSeconds: json['slow_mode_seconds'] as int? ?? 0,
       visibilityReasonId: json['visibility_reason_id'] as int? ?? 99,
       isWarning: json['is_warning'] == true,
@@ -2624,6 +2636,7 @@ class TopicDetail {
     int? lastReadPostId,
     TopicTimelineLookup? timelineLookup,
     int? highestPostNumber,
+    int? messageBusLastId,
     int? slowModeSeconds,
     TopicTimer? topicTimer,
     bool clearTopicTimer = false,
@@ -2689,6 +2702,7 @@ class TopicDetail {
       lastReadPostId: lastReadPostId ?? this.lastReadPostId,
       timelineLookup: timelineLookup ?? this.timelineLookup,
       highestPostNumber: highestPostNumber ?? this.highestPostNumber,
+      messageBusLastId: messageBusLastId ?? this.messageBusLastId,
       slowModeSeconds: slowModeSeconds ?? this.slowModeSeconds,
       topicTimer: clearTopicTimer ? null : (topicTimer ?? this.topicTimer),
       visibilityReasonId: visibilityReasonId ?? this.visibilityReasonId,

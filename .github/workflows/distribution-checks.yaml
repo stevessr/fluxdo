@@ -75,7 +75,7 @@ jobs:
           python3 scripts/ci/macos/test_package_auth.py
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.0'
+          flutter-version: '3.50.3'
           cache: true
       - name: Prepare isolated signing keychain
         env:
@@ -92,6 +92,7 @@ jobs:
         timeout-minutes: 10
         run: |
           dart tool/sync_ide_sdk.dart
+          dart tool/package_patch.dart
           flutter build macos --release --config-only --verbose
           test -d build/macos/SourcePackages/artifacts/sparkle/Sparkle/Sparkle.xcframework
           test -f build/macos/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update

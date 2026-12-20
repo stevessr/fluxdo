@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -16,13 +18,20 @@ import 'package:fluxdo/pages/topic_detail_page/widgets/topic_detail_header.dart'
 import 'package:fluxdo/pages/topic_detail_page/widgets/topic_more_topics.dart';
 import 'package:fluxdo/pages/topic_detail_page/widgets/topic_post_list.dart';
 import 'package:fluxdo/pages/topic_detail_page/widgets/topic_status_notices.dart';
+import 'package:fluxdo/widgets/common/avatar_glow.dart';
 import 'package:fluxdo/widgets/common/positioned_stream_list.dart';
 import 'package:fluxdo/widgets/common/relative_time_text.dart';
+import 'package:fluxdo/widgets/common/sliver_item_background.dart';
 import 'package:fluxdo/widgets/common/topic_badges.dart';
+import 'package:fluxdo/utils/app_scroll_behavior.dart';
 import 'package:fluxdo/utils/time_utils.dart';
+import 'package:fluxdo/utils/scroll_busy_signal.dart';
 import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/services/discourse/discourse_service.dart';
 import 'package:fluxdo/services/screen_track.dart';
+import 'package:fluxdo/theme/theme_style.dart';
+import 'package:fluxdo_render/fluxdo_render.dart'
+    show FluxdoRender, InlineSpanText, TableSliceNode;
 import 'package:fluxdo/services/local_notification_service.dart'
     show navigatorKey;
 import 'package:scroll_to_index/scroll_to_index.dart';
@@ -142,7 +151,12 @@ void main() {
     failed.dispose();
   });
 
-  Widget app({VoidCallback? onShowMembers, Widget? body}) => ProviderScope(
+  Widget app({
+    VoidCallback? onShowMembers,
+    Widget? body,
+    ThemeData? theme,
+    int? highlightPostNumber,
+  }) => ProviderScope(
     overrides: [
       sharedPreferencesProvider.overrideWithValue(prefs),
       categoryMapProvider.overrideWith(
@@ -153,6 +167,8 @@ void main() {
     ],
     child: TranslationProvider(
       child: MaterialApp(
+        scrollBehavior: appScrollBehavior,
+        theme: theme,
         navigatorKey: navigatorKey,
         locale: const Locale('zh'),
         supportedLocales: AppLocaleUtils.supportedLocales,
@@ -174,7 +190,7 @@ void main() {
               headingAnchorRegistry: toc.registry,
               headerKey: headerKey,
               selectedPostNumber: null,
-              highlightPostNumber: null,
+              highlightPostNumber: highlightPostNumber,
               isLoggedIn: false,
               hasMoreBefore: hasMoreBefore,
               hasMoreAfter: hasMoreAfter,
@@ -200,7 +216,7 @@ void main() {
                   controller.updateScrollIndexToPostNumber,
               onPostSegmentRangesChanged: controller.updatePostSegmentRanges,
               onJumpToPost: (_) {},
-              onReply: (_, {initialContent}) {},
+              onReply: (_, {initialContent, forceFullEditor = false}) {},
               onEdit: (_) {},
               onRefreshPost: (_) {},
               onVoteChanged: (_, _) {},
@@ -221,6 +237,7 @@ void main() {
   Future<void> disposeList(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 20));
+    ScrollBusySignal.reset();
   }
 
   Future<void> jumpToFloor(WidgetTester tester, int number) async {
@@ -260,6 +277,113 @@ void main() {
     expect(before, inExclusiveRange(59.97, 60.0));
     expect(progress.value, inExclusiveRange(60.0, 60.03));
     await disposeList(tester);
+  });
+
+  for (final highlight in [false, true]) {
+    testWidgets('页面和帖子底色不同时长帖光晕延伸到首段，楼层高亮 $highlight', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(highlight ? 1040 : 390, 800);
+      addTearDown(tester.view.reset);
+      final originalShadows = debugDisableShadows;
+      debugDisableShadows = false;
+      final pixels = GlobalKey();
+      final theme = ThemeData.dark();
+      final longPost = post(
+        60,
+        cooked: '<p>1</p><hr>${'<p>后续正文</p>' * 220}',
+      ).copyWith(primaryGroupName: 'g-merchant');
+      details.value = topic([longPost]);
+      try {
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: pixels,
+            child: app(
+              theme: theme.copyWith(
+                scaffoldBackgroundColor: theme.colorScheme.secondaryContainer,
+              ),
+              highlightPostNumber: highlight ? longPost.postNumber : null,
+            ),
+          ),
+        );
+        await tester.pump();
+        if (highlight) {
+          final scroll = controller.scrollController;
+          scroll.jumpTo(scroll.offset + 8.5);
+        }
+        await tester.pump(const Duration(seconds: 5));
+        final avatar = tester.getRect(find.byType(AvatarGlow));
+        final body = tester.getRect(
+          find.byKey(ValueKey('long-chunk-${longPost.id}-0')).first,
+        );
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(pixels),
+        );
+        await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          try {
+            final bytes = (await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            ))!;
+            int red(int x, int y) => bytes.getUint8((y * image.width + x) * 4);
+            // 金色光晕在暗底上抬高红色分量，跨过接缝后应逐渐回落到底色。
+            final x = avatar.center.dx.round();
+            final y = body.top.round();
+            final center = body.center.dx.round();
+            final background = red(center, y);
+            final expected = highlight
+                ? Color.alphaBlend(
+                    theme.colorScheme.primaryContainer.withValues(alpha: 0.3),
+                    theme.colorScheme.surface,
+                  )
+                : theme.colorScheme.surface;
+            expect(background, closeTo(expected.r * 255, 1));
+            expect(background, closeTo(red(center, y - 1), 1));
+            expect(red(x, y + 1), inExclusiveRange(background, red(x, y - 1)));
+            if (highlight) {
+              // 宽屏两侧仍露出页面底色，滚动时楼层高亮只跟随内容。
+              final page = theme.colorScheme.secondaryContainer.r * 255;
+              expect(red(4, y - 1), closeTo(page, 1));
+              expect(red(4, y + 1), closeTo(page, 1));
+            }
+          } finally {
+            image.dispose();
+          }
+        });
+      } finally {
+        debugDisableShadows = originalShadows;
+        await disposeList(tester);
+      }
+    });
+  }
+
+  testWidgets('长帖光晕动画不重绘列表底色和正文', (tester) async {
+    details.value = topic([
+      post(
+        60,
+        cooked: '<p>后续正文</p>' * 220,
+      ).copyWith(primaryGroupName: 'g-merchant'),
+    ]);
+    await tester.pumpWidget(app());
+    await tester.pump(const Duration(seconds: 1));
+    final glow = tester.renderObject<RenderRepaintBoundary>(
+      find.byType(AvatarGlow),
+    );
+    final background = tester.renderObject(find.byType(SliverItemBackgrounds));
+    final painted = <RenderObject>{};
+    final original = debugOnProfilePaint;
+    glow.debugResetMetrics();
+    try {
+      debugOnProfilePaint = painted.add;
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(glow.debugAsymmetricPaintCount, greaterThan(0));
+      expect(painted, isNot(contains(background)));
+      expect(painted.whereType<RenderItemBackground>(), isEmpty);
+    } finally {
+      debugOnProfilePaint = original;
+      await disposeList(tester);
+    }
   });
 
   testWidgets('只有一楼的长正文也能从零连续读到满进度', (tester) async {
@@ -414,8 +538,7 @@ void main() {
     expect(tester.getTopLeft(floor(85)).dy, closeTo(0, 0.5));
     expect(reported, isNotEmpty);
     expect(layoutChanges, greaterThan(changesBeforeJump));
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('拖动中分页下一帧显示，并保持位置和后续拖动', (tester) async {
@@ -458,8 +581,7 @@ void main() {
       contains('post-20'),
     );
     expect(tester.getTopLeft(floor(60)).dy, closeTo(before - 40, 0.5));
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('上方短帖更新成长帖分块后仍保留阅读楼层', (tester) async {
@@ -479,8 +601,7 @@ void main() {
     expect(tester.getTopLeft(floor(60)).dy, closeTo(before, 0.5));
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(floor(60)).dy, closeTo(before, 0.5));
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('拖动到底部时分页结果下一帧进入视口', (tester) async {
@@ -503,8 +624,7 @@ void main() {
     );
     await gesture.up();
     await tester.pumpAndSettle();
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('长帖内按分块索引精确定位', (tester) async {
@@ -517,7 +637,11 @@ void main() {
       for (final item in details.value.postStream.posts)
         item.postNumber == 60 ? post(60, cooked: longHtml) : item,
     ]);
-    await tester.pumpWidget(app());
+    await tester.pumpWidget(
+      app(
+        theme: ThemeData(extensions: const [ThemeStyle(bodyLineHeight: 1.9)]),
+      ),
+    );
     await tester.pumpAndSettle();
     final done = controller.scrollToPostChunk(
       60,
@@ -532,6 +656,13 @@ void main() {
           widget.key == const ValueKey('long-chunk-60-1'),
     );
     expect(tester.getTopLeft(chunk).dy, closeTo(0, 0.5));
+    final render = tester.widget<FluxdoRender>(
+      find.descendant(of: chunk, matching: find.byType(FluxdoRender)),
+    );
+    expect(render.previousBlock, isNotNull);
+    expect(render.nextBlock, isNotNull);
+    expect(render.baseTextStyle!.height, 1.9);
+    expect(render.baseTextStyle!.letterSpacing, 0.0);
     controller.markPositioned();
     final boundary = controller.scrollController.offset - kToolbarHeight;
     final readings = <double>[];
@@ -544,8 +675,7 @@ void main() {
     for (var i = 1; i < readings.length; i++) {
       expect(readings[i] - readings[i - 1], inExclusiveRange(0.0, .05));
     }
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('空窗口收到首批帖子后按目标楼层定位', (tester) async {
@@ -555,8 +685,7 @@ void main() {
     details.value = topic([for (var i = 40; i < 100; i++) post(i)]);
     await tester.pump();
     expect(tester.getTopLeft(floor(60)).dy, closeTo(0, 0.5));
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('目录跨远距离跳转到长帖内部标题', (tester) async {
@@ -580,8 +709,7 @@ void main() {
     final target = toc.registry.contextOf(entry.anchorKey)!;
     final box = target.findRenderObject()! as RenderBox;
     expect(box.localToGlobal(Offset.zero).dy, closeTo(12, 0.5));
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(milliseconds: 20));
+    await disposeList(tester);
   });
 
   testWidgets('私信标识独占标签行，回复数和时间对齐，成员入口随首帖滚动', (tester) async {
@@ -839,6 +967,149 @@ void main() {
     details.value = topic([for (var i = 95; i <= 120; i++) post(i)]);
     await tester.pump();
     expect(tester.getTopLeft(floor(105)).dy, closeTo(0, 0.5));
+    await disposeList(tester);
+  });
+
+  testWidgets('连续表格的回滑会复用图层，滚动停止时恢复真实单元格', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(400, 690));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    initialFloor = 1;
+    hasMoreBefore = hasMoreAfter = false;
+    final html = StringBuffer();
+    for (var n = 0; n < 6; n++) {
+      html.write('<p>测试数据 $n</p><table><thead>');
+      for (var r = 0; r < 12; r++) {
+        if (r == 1) html.write('</thead><tbody>');
+        final tag = r == 0 ? 'th' : 'td';
+        html.write('<tr>');
+        for (var c = 0; c < 9; c++) {
+          html.write('<$tag><strong>133.6</strong> $r / $c</$tag>');
+        }
+        html.write('</tr>');
+      }
+      html.write('</tbody></table>');
+    }
+    final only = post(1, cooked: html.toString());
+    details.value = topic([only]).copyWith(
+      postStream: PostStream(posts: [only], stream: [only.id]),
+    );
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    controller.markPositioned();
+    final scroll = controller.scrollController;
+    final start = scroll.offset;
+    // 逐段经过前几张表，让真实单元格离开保活窗口。
+    final progress = controller.readingPositionNotifier;
+    var previous = progress.value;
+    for (var i = 1; i <= 35; i++) {
+      scroll.jumpTo(start + i * 110);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(visiblePosts, {1});
+      expect(progress.value, greaterThanOrEqualTo(previous));
+      previous = progress.value;
+    }
+    final blocks = find.byWidgetPredicate(
+      (w) => w is FluxdoRender && w.parsedNodes?.firstOrNull is TableSliceNode,
+    );
+    bool replaying() => blocks.evaluate().any(
+      (e) => find
+          .descendant(
+            of: find.byWidget(e.widget),
+            matching: find.byType(InlineSpanText),
+          )
+          .evaluate()
+          .isEmpty,
+    );
+    expect(blocks, findsWidgets);
+    expect(replaying(), isFalse);
+    await tester.flingFrom(const Offset(100, 200), const Offset(0, 300), 7800);
+    for (var i = 0; i < 45 && !replaying(); i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(replaying(), isTrue);
+    expect(progress.value, lessThan(previous));
+    expect(visiblePosts, {1});
+    await tester.pumpAndSettle();
+    expect(blocks, findsWidgets);
+    expect(replaying(), isFalse);
+    await disposeList(tester);
+  }, semanticsEnabled: false);
+
+  testWidgets('同一楼内滚过多段再返回，已展开的正文保持原高度', (tester) async {
+    final html =
+        '<details><summary>分段开关</summary><p>第一段正文</p></details>'
+        '${'<p>同一楼的后续正文，足够滚出列表缓存区。</p>' * 160}';
+    details.value = topic([post(60, cooked: html)]);
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    final summary = find.text('分段开关');
+    final firstChunk = find.byKey(const ValueKey('long-chunk-60-0'));
+    final scroll = controller.scrollController;
+    final start = scroll.offset;
+    final closedHeight = tester.getSize(firstChunk.first).height;
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    final openedHeight = tester.getSize(firstChunk.first).height;
+    expect(openedHeight, greaterThan(closedHeight));
+
+    Future<void> scrollBack() async {
+      scroll.jumpTo(start + 1600);
+      await tester.pumpAndSettle();
+      expect(summary, findsNothing, reason: '首段应已被回收');
+      expect(visiblePosts, contains(60));
+      scroll.jumpTo(start);
+      await tester.pumpAndSettle();
+    }
+
+    await scrollBack();
+    expect(tester.getSize(firstChunk.first).height, closeTo(openedHeight, .5));
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    await scrollBack();
+    expect(tester.getSize(firstChunk.first).height, closeTo(closedHeight, .5));
+    await disposeList(tester);
+  });
+
+  testWidgets('同一个列表里整帖销毁后，重新挂载相同楼层不恢复旧交互', (tester) async {
+    final html =
+        '<details><summary>本帖开关</summary>'
+        '<details><summary>原先可见的内层</summary></details></details>'
+        '${'<p>同一楼的后续正文，足够滚出列表缓存区。</p>' * 160}';
+    final original = post(60, cooked: html);
+    final others = [for (var i = 61; i < 100; i++) post(i)];
+    details.value = topic([original, ...others]);
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    final list = tester.state(find.byType(TopicPostList));
+    final open = find.text('本帖开关');
+    final inner = find.text('原先可见的内层');
+    expect(inner, findsNothing);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(inner, findsOneWidget);
+
+    await jumpToFloor(tester, 85);
+    expect(floor(60), findsNothing);
+    expect(find.byKey(const ValueKey('long-footer-60')), findsNothing);
+    expect(open, findsNothing);
+    await jumpToFloor(tester, 60);
+    expect(tester.state(find.byType(TopicPostList)), same(list));
+    expect(open, findsOneWidget);
+    expect(inner, findsNothing, reason: '整帖已销毁，旧组件缓存仍在也不能带回展开状态');
+
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(inner, findsOneWidget);
+    initialFloor = 61;
+    details.value = topic(others);
+    await tester.pumpAndSettle();
+    expect(open, findsNothing);
+    details.value = topic([original, ...others]);
+    await tester.pumpAndSettle();
+    await jumpToFloor(tester, 60);
+    expect(tester.state(find.byType(TopicPostList)), same(list));
+    expect(open, findsOneWidget);
+    expect(inner, findsNothing, reason: '相同 ID 和正文重新插入也属于新帖实例');
     await disposeList(tester);
   });
 

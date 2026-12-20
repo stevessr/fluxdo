@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -65,11 +67,56 @@ class ExportResult {
   final String? displayName;
 }
 
+/// 导出或正文同步期间检测到账号切换/登出时抛出的中止异常。
+class ExportAccountSwitchedException implements Exception {
+  const ExportAccountSwitchedException([this.message = '账号状态已变更，已中止正文拉取']);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// 导出工具类
 class ExportUtils {
   ExportUtils._();
 
-  static final DiscourseService _service = DiscourseService();
+  static final Object _kValidityZoneKey = Object();
+  static final Object _kDiscourseServiceZoneKey = Object();
+
+  /// 在当前异步 Zone 中绑定账号有效性校验与可选的 [DiscourseService] 实例，
+  /// 使跨中间层（如 `NotionSyncService.convertPostsToBlocks`）调入 [ExportUtils]
+  /// 的 `getPosts` / `getPostRaw` 均受切号/登出保护。
+  static Future<T> runWithAccountGuard<T>({
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
+    required Future<T> Function() action,
+  }) {
+    final zoneValues = <Object, Object>{};
+    if (isAccountStillValid != null) {
+      zoneValues[_kValidityZoneKey] = isAccountStillValid;
+    }
+    if (discourseService != null) {
+      zoneValues[_kDiscourseServiceZoneKey] = discourseService;
+    }
+    if (zoneValues.isEmpty) return action();
+    return runZoned(action, zoneValues: zoneValues);
+  }
+
+  static DiscourseService _resolveService(DiscourseService? override) {
+    if (override != null) return override;
+    final fromZone = Zone.current[_kDiscourseServiceZoneKey];
+    if (fromZone is DiscourseService) return fromZone;
+    return DiscourseService();
+  }
+
+  static void _ensureAccountStillValid(bool Function()? override) {
+    final checker =
+        override ?? (Zone.current[_kValidityZoneKey] as bool Function()?);
+    if (checker != null && !checker()) {
+      throw const ExportAccountSwitchedException();
+    }
+  }
 
   /// Markdown 导出最大帖子数限制（需要逐个请求原始内容）
   static const int maxMarkdownPosts = 10;
@@ -93,7 +140,10 @@ class ExportUtils {
     required ExportFormat format,
     required ExportDelivery delivery,
     void Function(int current, int total)? onProgress,
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
   }) async {
+    _ensureAccountStillValid(isAccountStillValid);
     // 获取需要导出的帖子 ID 列表
     List<int> postIds;
     if (scope == ExportScope.firstPostOnly) {
@@ -121,6 +171,8 @@ class ExportUtils {
       topicId: detail.id,
       postIds: postIds,
       onProgress: format == ExportFormat.html ? onProgress : null,
+      isAccountStillValid: isAccountStillValid,
+      discourseService: discourseService,
     );
 
     if (posts.isEmpty) {
@@ -130,13 +182,20 @@ class ExportUtils {
     String content;
     switch (format) {
       case ExportFormat.markdown:
-        content = await _exportToMarkdown(detail, posts, onProgress);
+        content = await _exportToMarkdown(
+          detail,
+          posts,
+          onProgress,
+          isAccountStillValid: isAccountStillValid,
+          discourseService: discourseService,
+        );
         break;
       case ExportFormat.html:
         content = _exportToHtml(detail, posts);
         break;
     }
 
+    _ensureAccountStillValid(isAccountStillValid);
     final outcome = await _deliverAsFile(
       content,
       detail.title,
@@ -157,7 +216,10 @@ class ExportUtils {
     required TopicDetail detail,
     required ExportScope scope,
     void Function(int current, int total)? onProgress,
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
   }) async {
+    _ensureAccountStillValid(isAccountStillValid);
     List<int> postIds;
     if (scope == ExportScope.firstPostOnly) {
       if (detail.postStream.stream.isEmpty) return const [];
@@ -169,6 +231,8 @@ class ExportUtils {
       topicId: detail.id,
       postIds: postIds,
       onProgress: onProgress,
+      isAccountStillValid: isAccountStillValid,
+      discourseService: discourseService,
     );
   }
 
@@ -178,8 +242,16 @@ class ExportUtils {
     required TopicDetail detail,
     required List<Post> posts,
     void Function(int current, int total)? onProgress,
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
   }) {
-    return _exportToMarkdown(detail, posts, onProgress);
+    return _exportToMarkdown(
+      detail,
+      posts,
+      onProgress,
+      isAccountStillValid: isAccountStillValid,
+      discourseService: discourseService,
+    );
   }
 
   /// 批量获取帖子数据
@@ -187,7 +259,11 @@ class ExportUtils {
     required int topicId,
     required List<int> postIds,
     void Function(int current, int total)? onProgress,
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
   }) async {
+    _ensureAccountStillValid(isAccountStillValid);
+    final service = _resolveService(discourseService);
     final allPosts = <Post>[];
     final total = postIds.length;
 
@@ -197,11 +273,15 @@ class ExportUtils {
         await Future.delayed(const Duration(milliseconds: _requestDelayMs));
       }
 
+      _ensureAccountStillValid(isAccountStillValid);
       final batchIds = postIds.skip(i).take(_batchSize).toList();
       try {
-        final postStream = await _service.getPosts(topicId, batchIds);
+        final postStream = await service.getPosts(topicId, batchIds);
+        _ensureAccountStillValid(isAccountStillValid);
         allPosts.addAll(postStream.posts);
         onProgress?.call(allPosts.length, total);
+      } on ExportAccountSwitchedException {
+        rethrow;
       } catch (e) {
         debugPrint(
           '[ExportUtils] getPosts failed for batch starting at $i: $e',
@@ -219,8 +299,12 @@ class ExportUtils {
   static Future<String> _exportToMarkdown(
     TopicDetail detail,
     List<Post> posts,
-    void Function(int current, int total)? onProgress,
-  ) async {
+    void Function(int current, int total)? onProgress, {
+    bool Function()? isAccountStillValid,
+    DiscourseService? discourseService,
+  }) async {
+    _ensureAccountStillValid(isAccountStillValid);
+    final service = _resolveService(discourseService);
     final buffer = StringBuffer();
 
     // 标题
@@ -235,12 +319,14 @@ class ExportUtils {
 
     // 获取每个帖子的原始 Markdown
     for (int i = 0; i < posts.length; i++) {
+      _ensureAccountStillValid(isAccountStillValid);
       final post = posts[i];
       onProgress?.call(i + 1, posts.length);
 
       // 请求间隔，避免被服务器限流
       if (i > 0) {
         await Future.delayed(const Duration(milliseconds: _requestDelayMs));
+        _ensureAccountStillValid(isAccountStillValid);
       }
 
       // 帖子头部
@@ -250,7 +336,11 @@ class ExportUtils {
       // 尝试获取原始 Markdown，如果失败则使用 cooked
       String? raw;
       try {
-        raw = await _service.getPostRaw(post.id);
+        _ensureAccountStillValid(isAccountStillValid);
+        raw = await service.getPostRaw(post.id);
+        _ensureAccountStillValid(isAccountStillValid);
+      } on ExportAccountSwitchedException {
+        rethrow;
       } catch (e) {
         debugPrint('[ExportUtils] getPostRaw failed for post ${post.id}: $e');
       }

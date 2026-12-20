@@ -188,5 +188,7 @@
   "imageMask_catAccount": "Account/Private",
   "imageMask_catQrCode": "QR code",
   "imageMask_catManual": "Manual",
-  "imageMask_multiTapHint": "Tap a thumbnail to mask privacy or edit"
+  "imageMask_multiTapHint": "Tap a thumbnail to mask privacy or edit",
+  "image_pauseAnimation": "Pause animation",
+  "image_playAnimation": "Play animation"
 }

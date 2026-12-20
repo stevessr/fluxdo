@@ -8,7 +8,7 @@ import '../../../../models/topic.dart';
 import '../../../../services/discourse/discourse_service.dart';
 import '../../../../services/discourse_cache_manager.dart';
 import '../../../../services/emoji_handler.dart';
-import '../../../common/app_bottom_sheet.dart';
+import '../../../common/scroll_image_loader.dart';
 import '../../../common/smart_avatar.dart';
 import '../../../user/user_card.dart';
 
@@ -252,15 +252,13 @@ class _PostReactionUsersSheetState extends State<PostReactionUsersSheet> {
                   ),
                 )
               else if (emojiId != null)
-                AnimatedBuilder(
-                  animation: EmojiHandler(),
-                  builder: (context, _) => Image(
-                    image: emojiImageProvider(_getEmojiUrl(emojiId)),
-                    width: 18,
-                    height: 18,
-                    errorBuilder: (_, _, _) =>
-                        const SizedBox(width: 18, height: 18),
-                  ),
+                Image(
+                  image: emojiImageProvider(_getEmojiUrl(emojiId)),
+                  frameBuilder: ScrollImageLoader.frame,
+                  width: 18,
+                  height: 18,
+                  errorBuilder: (_, _, _) =>
+                      const SizedBox(width: 18, height: 18),
                 ),
               const SizedBox(width: 4),
               Text(
@@ -362,15 +360,13 @@ class _PostReactionUsersSheetState extends State<PostReactionUsersSheet> {
               ),
               // 回应 emoji（仅在"全部"标签下显示）
               if (_selectedReactionId == null)
-                AnimatedBuilder(
-                  animation: EmojiHandler(),
-                  builder: (context, _) => Image(
-                    image: emojiImageProvider(_getEmojiUrl(item.reactionId)),
-                    width: 20,
-                    height: 20,
-                    errorBuilder: (_, _, _) =>
-                        const SizedBox(width: 20, height: 20),
-                  ),
+                Image(
+                  image: emojiImageProvider(_getEmojiUrl(item.reactionId)),
+                  frameBuilder: ScrollImageLoader.frame,
+                  width: 20,
+                  height: 20,
+                  errorBuilder: (_, _, _) =>
+                      const SizedBox(width: 20, height: 20),
                 ),
             ],
           ),

@@ -1,7 +1,10 @@
 import 'dart:io';
 
 import '_cli_ui.dart';
+import '_semver.dart';
 import '_workspace_cli.dart';
+
+export '_semver.dart' show selectLatestReleaseTag;
 
 final _versionPattern = RegExp(r'^\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?$');
 final _cliUi = CliUi();
@@ -454,7 +457,7 @@ Future<String> _gitStdout(List<String> arguments) async {
 
 Future<_ReleaseOptions> _resolveReleaseOptions(
   _ReleaseOptions options,
-  _SemVersion current,
+  SemVersion current,
 ) async {
   if (options.target != null) {
     return options;
@@ -582,57 +585,84 @@ String _readCurrentVersion(File pubspecFile) {
   return match.group(1)!.split('+').first.trim();
 }
 
+({String version, String source, String? latestTagName})
+resolveReleaseBaseline({
+  required String pubspecVersion,
+  required Iterable<String> tags,
+}) {
+  final baseline = _resolveBaselineFromTags(
+    pubspecVersion: pubspecVersion,
+    tags: tags,
+  );
+  return (
+    version: baseline.version.toString(),
+    source: baseline.source,
+    latestTagName: baseline.latestTagName,
+  );
+}
+
 Future<_VersionBaseline> _resolveCurrentBaseline(String pubspecVersion) async {
-  final pubspecSemver = _SemVersion.parse(pubspecVersion);
-  final latestTag = await _readLatestReleaseTag();
+  final tags = await _readReleaseTags();
+  return _resolveBaselineFromTags(
+    pubspecVersion: pubspecVersion,
+    tags: tags,
+  );
+}
+
+_VersionBaseline _resolveBaselineFromTags({
+  required String pubspecVersion,
+  required Iterable<String> tags,
+}) {
+  final pubspecSemver = _parseSemVersion(pubspecVersion);
+  final latestTag = selectLatestReleaseTagEntry(tags);
   if (latestTag == null) {
     return _VersionBaseline(pubspecSemver, 'pubspec.yaml', latestTagName: null);
   }
 
-  final tagName = 'v${latestTag.toString()}';
-  if (latestTag.coreString == pubspecSemver.coreString) {
-    return _VersionBaseline(
-      latestTag,
-      'latest git tag',
-      latestTagName: tagName,
-    );
-  }
-
-  return latestTag.compareCore(pubspecSemver) > 0
-      ? _VersionBaseline(latestTag, 'latest git tag', latestTagName: tagName)
-      : _VersionBaseline(pubspecSemver, 'pubspec.yaml', latestTagName: tagName);
+  return latestTag.version.compareTo(pubspecSemver) >= 0
+      ? _VersionBaseline(
+          latestTag.version,
+          'latest git tag',
+          latestTagName: latestTag.tagName,
+        )
+      : _VersionBaseline(
+          pubspecSemver,
+          'pubspec.yaml',
+          latestTagName: latestTag.tagName,
+        );
 }
 
-Future<_SemVersion?> _readLatestReleaseTag() async {
+SemVersion _parseSemVersion(String input) {
+  final version = SemVersion.tryParse(input);
+  if (version == null) {
+    _cliUi.error('无法解析版本号: $input');
+    exit(64);
+  }
+  return version;
+}
+
+Future<List<String>> _readReleaseTags() async {
   final result = await Process.run(
     'git',
-    const ['tag', '--list', 'v*', '--sort=-v:refname'],
+    const ['tag', '--list', 'v*'],
     runInShell: Platform.isWindows,
     workingDirectory: workspaceRootPath,
   );
   if (result.exitCode != 0) {
-    return null;
+    return const [];
   }
 
-  final tags = result.stdout
+  return result.stdout
       .toString()
       .split(RegExp(r'\r?\n'))
       .map((line) => line.trim())
-      .where((line) => line.isNotEmpty);
-
-  for (final tag in tags) {
-    final normalized = tag.startsWith('v') ? tag.substring(1) : tag;
-    final version = _SemVersion.tryParse(normalized);
-    if (version != null) {
-      return version;
-    }
-  }
-  return null;
+      .where((line) => line.isNotEmpty)
+      .toList();
 }
 
-_SemVersion _resolveTargetVersion({
+SemVersion _resolveTargetVersion({
   required String rawTarget,
-  required _SemVersion current,
+  required SemVersion current,
   String? preid,
   required _ReleaseTrack track,
 }) {
@@ -649,7 +679,7 @@ _SemVersion _resolveTargetVersion({
     exit(64);
   }
 
-  final explicitVersion = _SemVersion.parse(normalizedTarget);
+  final explicitVersion = _parseSemVersion(normalizedTarget);
   _assertExplicitVersionMatchesTrack(explicitVersion, track);
   if (explicitVersion.compareTo(current) <= 0) {
     _cliUi.error('显式版本必须大于当前版本基线 ${current.toString()}');
@@ -659,7 +689,7 @@ _SemVersion _resolveTargetVersion({
 }
 
 void _assertExplicitVersionMatchesTrack(
-  _SemVersion explicitVersion,
+  SemVersion explicitVersion,
   _ReleaseTrack track,
 ) {
   if (track == _ReleaseTrack.release && explicitVersion.isPrerelease) {
@@ -672,8 +702,8 @@ void _assertExplicitVersionMatchesTrack(
   }
 }
 
-_SemVersion _bumpVersion(
-  _SemVersion current,
+SemVersion _bumpVersion(
+  SemVersion current,
   _ReleaseBump bump, {
   String? preid,
 }) {
@@ -691,28 +721,28 @@ _SemVersion _bumpVersion(
       if (current.isPrerelease && current.patch == 0) {
         return current.withoutPrerelease();
       }
-      return _SemVersion(current.major, current.minor + 1, 0);
+      return SemVersion(current.major, current.minor + 1, 0);
     case _ReleaseBump.major:
       if (current.isPrerelease && current.minor == 0 && current.patch == 0) {
         return current.withoutPrerelease();
       }
-      return _SemVersion(current.major + 1, 0, 0);
+      return SemVersion(current.major + 1, 0, 0);
     case _ReleaseBump.prepatch:
-      return _SemVersion(
+      return SemVersion(
         current.major,
         current.minor,
         current.patch + 1,
         prerelease: _initialPrerelease(effectivePreid),
       );
     case _ReleaseBump.preminor:
-      return _SemVersion(
+      return SemVersion(
         current.major,
         current.minor + 1,
         0,
         prerelease: _initialPrerelease(effectivePreid),
       );
     case _ReleaseBump.premajor:
-      return _SemVersion(
+      return SemVersion(
         current.major + 1,
         0,
         0,
@@ -720,7 +750,7 @@ _SemVersion _bumpVersion(
       );
     case _ReleaseBump.next:
       if (!current.isPrerelease) {
-        return _SemVersion(
+        return SemVersion(
           current.major,
           current.minor,
           current.patch + 1,
@@ -733,7 +763,7 @@ _SemVersion _bumpVersion(
 
 String _initialPrerelease(String? preid) => '${preid ?? 'beta'}.0';
 
-_SemVersion _incrementPrerelease(_SemVersion current, {String? preid}) {
+SemVersion _incrementPrerelease(SemVersion current, {String? preid}) {
   final info = current.prereleaseInfo;
   final desiredId = preid ?? info?.identifier ?? 'beta';
   if (info != null && info.identifier == desiredId && info.number != null) {
@@ -742,25 +772,25 @@ _SemVersion _incrementPrerelease(_SemVersion current, {String? preid}) {
       prerelease: _formatPrerelease(
         desiredId,
         nextNumber,
-        style: info.style == _PrereleaseStyle.bare
-            ? _PrereleaseStyle.dot
+        style: info.style == PrereleaseStyle.bare
+            ? PrereleaseStyle.dot
             : info.style,
       ),
     );
   }
   return current.copyWith(
-    prerelease: _formatPrerelease(desiredId, 0, style: _PrereleaseStyle.dot),
+    prerelease: _formatPrerelease(desiredId, 0, style: PrereleaseStyle.dot),
   );
 }
 
 String _formatPrerelease(
   String id,
   int number, {
-  required _PrereleaseStyle style,
+  required PrereleaseStyle style,
 }) {
   return switch (style) {
-    _PrereleaseStyle.compact => '$id$number',
-    _PrereleaseStyle.dot || _PrereleaseStyle.bare => '$id.$number',
+    PrereleaseStyle.compact => '$id$number',
+    PrereleaseStyle.dot || PrereleaseStyle.bare => '$id.$number',
   };
 }
 
@@ -782,7 +812,7 @@ String _buildVersionCode(DateTime now) {
 }
 
 Future<_InteractiveReleaseSelection?> _promptReleaseOptions(
-  _SemVersion current, {
+  SemVersion current, {
   String? seedPreid,
   required bool initialDryRun,
   required _ReleaseTrack track,
@@ -821,7 +851,7 @@ Future<_InteractiveReleaseSelection?> _promptReleaseOptions(
   );
 }
 
-String _defaultPreid(String? seedPreid, _SemVersion current) {
+String _defaultPreid(String? seedPreid, SemVersion current) {
   final trimmed = seedPreid?.trim();
   if (trimmed != null && trimmed.isNotEmpty) {
     return trimmed;
@@ -830,7 +860,7 @@ String _defaultPreid(String? seedPreid, _SemVersion current) {
 }
 
 Future<String?> _promptReleaseTarget(
-  _SemVersion current, {
+  SemVersion current, {
   required _ReleaseTrack track,
   required String defaultPreid,
 }) async {
@@ -928,7 +958,7 @@ Future<String?> _promptReleaseTarget(
 }
 
 Future<String?> _promptExplicitVersion(
-  _SemVersion current, {
+  SemVersion current, {
   required _ReleaseTrack track,
 }) async {
   final example = track == _ReleaseTrack.prerelease
@@ -943,7 +973,7 @@ Future<String?> _promptExplicitVersion(
         return '版本号格式错误，应为 x.y.z 或 x.y.z-beta.0';
       }
 
-      final explicitVersion = _SemVersion.tryParse(normalized);
+      final explicitVersion = SemVersion.tryParse(normalized);
       if (explicitVersion == null) {
         return '无法解析版本号: $raw';
       }
@@ -961,7 +991,7 @@ Future<String?> _promptExplicitVersion(
   );
 }
 
-Future<_ReleaseTrack?> _promptReleaseTrack(_SemVersion current) {
+Future<_ReleaseTrack?> _promptReleaseTrack(SemVersion current) {
   return _cliUi.select(
     title: '选择发版通道',
     defaultIndex: current.isPrerelease ? 1 : 0,
@@ -996,7 +1026,7 @@ bool _needsPreid(String target, {required _ReleaseTrack track}) {
 }
 
 Future<String?> _promptPreid(
-  _SemVersion current,
+  SemVersion current,
   String target,
   String defaultPreid,
 ) async {
@@ -1200,7 +1230,7 @@ class _VersionBaseline {
     required this.latestTagName,
   });
 
-  final _SemVersion version;
+  final SemVersion version;
   final String source;
   final String? latestTagName;
 }
@@ -1284,170 +1314,4 @@ extension _ReleaseTrackX on _ReleaseTrack {
 Never _invalidTrack(String value) {
   _cliUi.error('未知通道: $value，可选值为 release / prerelease / any');
   exit(64);
-}
-
-enum _PrereleaseStyle { dot, compact, bare }
-
-class _PrereleaseInfo {
-  const _PrereleaseInfo({
-    required this.identifier,
-    required this.number,
-    required this.style,
-  });
-
-  final String identifier;
-  final int? number;
-  final _PrereleaseStyle style;
-}
-
-class _SemVersion implements Comparable<_SemVersion> {
-  const _SemVersion(this.major, this.minor, this.patch, {this.prerelease});
-
-  factory _SemVersion.parse(String input) {
-    final version = tryParse(input);
-    if (version == null) {
-      _cliUi.error('无法解析版本号: $input');
-      exit(64);
-    }
-    return version;
-  }
-
-  static _SemVersion? tryParse(String input) {
-    final match = RegExp(r'^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$')
-        .firstMatch(input);
-    if (match == null) {
-      return null;
-    }
-    return _SemVersion(
-      int.parse(match.group(1)!),
-      int.parse(match.group(2)!),
-      int.parse(match.group(3)!),
-      prerelease: match.group(4),
-    );
-  }
-
-  final int major;
-  final int minor;
-  final int patch;
-  final String? prerelease;
-
-  bool get isPrerelease => prerelease != null && prerelease!.isNotEmpty;
-  String get coreString => '$major.$minor.$patch';
-
-  _PrereleaseInfo? get prereleaseInfo {
-    final value = prerelease;
-    if (value == null || value.isEmpty) {
-      return null;
-    }
-
-    final dotMatch = RegExp(r'^([0-9A-Za-z-]+)\.(\d+)$').firstMatch(value);
-    if (dotMatch != null) {
-      return _PrereleaseInfo(
-        identifier: dotMatch.group(1)!,
-        number: int.parse(dotMatch.group(2)!),
-        style: _PrereleaseStyle.dot,
-      );
-    }
-
-    final compactMatch = RegExp(r'^([A-Za-z-]+)(\d+)$').firstMatch(value);
-    if (compactMatch != null) {
-      return _PrereleaseInfo(
-        identifier: compactMatch.group(1)!,
-        number: int.parse(compactMatch.group(2)!),
-        style: _PrereleaseStyle.compact,
-      );
-    }
-
-    return _PrereleaseInfo(
-      identifier: value,
-      number: null,
-      style: _PrereleaseStyle.bare,
-    );
-  }
-
-  int compareCore(_SemVersion other) {
-    if (major != other.major) {
-      return major.compareTo(other.major);
-    }
-    if (minor != other.minor) {
-      return minor.compareTo(other.minor);
-    }
-    return patch.compareTo(other.patch);
-  }
-
-  _SemVersion withoutPrerelease() => _SemVersion(major, minor, patch);
-
-  _SemVersion copyWith({
-    int? major,
-    int? minor,
-    int? patch,
-    String? prerelease,
-  }) {
-    return _SemVersion(
-      major ?? this.major,
-      minor ?? this.minor,
-      patch ?? this.patch,
-      prerelease: prerelease,
-    );
-  }
-
-  @override
-  int compareTo(_SemVersion other) {
-    final core = compareCore(other);
-    if (core != 0) {
-      return core;
-    }
-
-    final left = prerelease;
-    final right = other.prerelease;
-    if (left == null && right == null) {
-      return 0;
-    }
-    if (left == null) {
-      return 1;
-    }
-    if (right == null) {
-      return -1;
-    }
-
-    final leftParts = left.split('.');
-    final rightParts = right.split('.');
-    final maxLength = leftParts.length > rightParts.length
-        ? leftParts.length
-        : rightParts.length;
-    for (var index = 0; index < maxLength; index++) {
-      if (index >= leftParts.length) {
-        return -1;
-      }
-      if (index >= rightParts.length) {
-        return 1;
-      }
-
-      final leftPart = leftParts[index];
-      final rightPart = rightParts[index];
-      final leftNumber = int.tryParse(leftPart);
-      final rightNumber = int.tryParse(rightPart);
-      if (leftNumber != null && rightNumber != null) {
-        if (leftNumber != rightNumber) {
-          return leftNumber.compareTo(rightNumber);
-        }
-        continue;
-      }
-      if (leftNumber != null) {
-        return -1;
-      }
-      if (rightNumber != null) {
-        return 1;
-      }
-      if (leftPart != rightPart) {
-        return leftPart.compareTo(rightPart);
-      }
-    }
-
-    return 0;
-  }
-
-  @override
-  String toString() =>
-      prerelease == null ? coreString : '$coreString-$prerelease';
 }

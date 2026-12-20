@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:common_ui/common_ui.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,14 +8,17 @@ import 'package:m3e_ui/m3e_ui.dart';
 import 'package:fluxdo_render/fluxdo_render.dart'
     show ContentTapTarget, ImageLinkScope;
 
-import '../../../services/blob_image_cache.dart';
+import '../../../services/blob_image_cache.dart' show SvgImageResponse;
+import '../../../services/discourse_cache_manager.dart';
 import '../../../services/image_decode_spec_memo.dart';
 import '../../../services/media_geometry_memo.dart';
 import '../../../utils/frame_jank_monitor.dart';
 import '../../../utils/image_paint_gate.dart';
 import '../../common/first_paint_probe.dart';
 import '../../common/hero_image.dart';
+import '../../common/image_capture_scope.dart';
 import '../../common/image_lift_menu.dart';
+import '../../common/scroll_image_loader.dart';
 import '../svg_view.dart';
 
 /// 帖子正文内容图组件:固定占位尺寸 + 解码分辨率约束 + 重绘隔离 + Hero。
@@ -43,6 +47,26 @@ class LazyImage extends StatefulWidget {
   /// 见 build 内注释。
   static const int _kMaxDecodeHeight = 4096;
 
+  /// 无声明尺寸图片的实测宽高比记忆上限（LRU 淘汰最久未用项）。
+  @visibleForTesting
+  static const int maxKnownAspectRatios = 512;
+
+  @visibleForTesting
+  static void debugRememberAspectRatio(String key, double ratio) =>
+      _LazyImageState._rememberAspectRatio(key, ratio);
+
+  @visibleForTesting
+  static double? debugLookupAspectRatio(String key) =>
+      _LazyImageState._lookupAspectRatio(key);
+
+  @visibleForTesting
+  static int get debugKnownAspectRatioCount =>
+      _LazyImageState._knownAspectRatios.length;
+
+  @visibleForTesting
+  static void debugClearKnownAspectRatios() =>
+      _LazyImageState._knownAspectRatios.clear();
+
   final ImageProvider imageProvider;
   final ImageProvider? fallbackImageProvider;
   final String? fallbackCacheKey;
@@ -54,7 +78,9 @@ class LazyImage extends StatefulWidget {
   final double? height;
   final BoxFit fit;
   final String heroTag;
-  final VoidCallback? onTap;
+
+  /// 同一地址可能在帖子里按多种尺寸解码，点击时直接交出这张图的 provider。
+  final ValueChanged<ImageProvider>? onTap;
 
   /// 打开菜单时传入屏幕上正在使用的解码规格，预览可直接接续同一条图片流。
   final void Function(
@@ -119,7 +145,24 @@ class _LazyImageState extends State<LazyImage> {
   /// 回跳(SCROLL-PROBE 抓到的负偏移区 backward jump 的图片份额)。
   /// 有记忆后重建首帧即以真实比例占位,重访零布局变化 —— 与
   /// DiscourseVideoPlayer 的比例记忆同款策略。
-  static final Map<String, double> _knownAspectRatios = {};
+  static final LinkedHashMap<String, double> _knownAspectRatios =
+      LinkedHashMap<String, double>();
+
+  static double? _lookupAspectRatio(String key) {
+    final value = _knownAspectRatios.remove(key);
+    if (value != null) {
+      _knownAspectRatios[key] = value;
+    }
+    return value;
+  }
+
+  static void _rememberAspectRatio(String key, double ratio) {
+    _knownAspectRatios.remove(key);
+    _knownAspectRatios[key] = ratio;
+    while (_knownAspectRatios.length > LazyImage.maxKnownAspectRatios) {
+      _knownAspectRatios.remove(_knownAspectRatios.keys.first);
+    }
+  }
 
   /// 本次会话解析到的实测比例(优先于静态记忆,驱动 AspectRatio)
   double? _resolvedRatio;
@@ -292,7 +335,7 @@ class _LazyImageState extends State<LazyImage> {
       if (ratio == null) return;
       final key = _activeKey;
       if (key != null && key.isNotEmpty) {
-        _knownAspectRatios[key] = ratio;
+        _rememberAspectRatio(key, ratio);
         // 持久备忘:冷启动后首次挂载也能加载前预留精确高度
         MediaGeometryMemo.remember(key, imgW, imgH);
       }
@@ -360,7 +403,6 @@ class _LazyImageState extends State<LazyImage> {
       _activeImage,
       width: cacheWidth,
       height: LazyImage._kMaxDecodeHeight,
-      policy: ResizeImagePolicy.fit,
     );
     final key = _activeKey;
     if (key != null) ImageDecodeSpecMemo.remember(key, provider);
@@ -397,7 +439,7 @@ class _LazyImageState extends State<LazyImage> {
       final baseColor = widget.placeholderColor == null
           ? theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.2)
           : widget.placeholderColor!.withValues(alpha: 0.35);
-      return Container(
+      final placeholder = Container(
         width: width,
         height: height ?? 200,
         alignment: Alignment.center,
@@ -414,8 +456,19 @@ class _LazyImageState extends State<LazyImage> {
               : M3eCircularProgress(value: progress, size: 24, strokeWidth: 2),
         ),
       );
+      return ImageCaptureScope.placeholder(context, placeholder);
     }
 
+    late final capturing = ImageCaptureScope.active(context);
+    Widget captureError(BuildContext ctx) => ImageCaptureScope.placeholder(
+      ctx,
+      SizedBox(
+        width: width,
+        height: height ?? 200,
+        child: const Center(child: Icon(Symbols.broken_image_rounded)),
+      ),
+      failed: true,
+    );
     final provider = _buildProvider(context);
     final knownSvg =
         widget.cacheKey != null &&
@@ -429,6 +482,8 @@ class _LazyImageState extends State<LazyImage> {
               width: width,
               height: height,
               fit: widget.fit,
+              placeholderBuilder: capturing ? (_) => placeholderBox() : null,
+              errorBuilder: capturing ? captureError : null,
             ),
           )
         : Image(
@@ -442,7 +497,10 @@ class _LazyImageState extends State<LazyImage> {
             // provider 变化(如窗口宽变化导致解码宽变)时保留旧帧,避免闪白
             gaplessPlayback: true,
             frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-              if (frame == null) return placeholderBox();
+              if (frame == null) {
+                ScrollImageLoader.pending(context);
+                return placeholderBox();
+              }
               _sourceHasFrame = true;
               _fallbackTimer?.cancel();
               // 首绘闸门:缓存同步命中(纹理早已上传)与已获准的直接显示;
@@ -526,18 +584,25 @@ class _LazyImageState extends State<LazyImage> {
                     width: width,
                     height: height,
                     fit: widget.fit,
-                    brokenBuilder: broken,
+                    placeholderBuilder: capturing
+                        ? (_) => placeholderBox()
+                        : null,
+                    brokenBuilder: capturing ? captureError : broken,
                   ),
                 );
               }
-              return broken(context);
+              return ImageCaptureScope.placeholder(
+                context,
+                broken(context),
+                failed: true,
+              );
             },
           );
 
     // 使用 HeroImage 封装 Hero 动画及可见性控制
     Widget imageWidget = HeroImage(
       heroTag: widget.heroTag,
-      onTap: widget.onTap,
+      onTap: widget.onTap == null ? null : () => widget.onTap?.call(provider),
       coverFlight: widget.coverFlight,
       flightImage: widget.coverFlight && !knownSvg ? provider : null,
       flightRadius: widget.flightRadius,
@@ -584,12 +649,12 @@ class _LazyImageState extends State<LazyImage> {
     var knownRatio = _resolvedRatio;
     final memoKey = _activeKey;
     if (knownRatio == null && memoKey != null && memoKey.isNotEmpty) {
-      knownRatio = _knownAspectRatios[memoKey];
+      knownRatio = _lookupAspectRatio(memoKey);
       if (knownRatio == null) {
         final memo = MediaGeometryMemo.peek(memoKey);
         if (memo != null && memo.$2 > 0) {
           knownRatio = memo.$1 / memo.$2;
-          _knownAspectRatios[memoKey] = knownRatio;
+          _rememberAspectRatio(memoKey, knownRatio);
         }
       }
     }

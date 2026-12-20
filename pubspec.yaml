@@ -1,7 +1,7 @@
 name: fluxdo
 description: "A new Flutter project."
 publish_to: 'none'
-version: 0.2.32+2026120215
+version: 0.2.34-beta.0+2026121518
 
 environment:
   sdk: ^3.14.0
@@ -72,7 +72,6 @@ dependencies:
     path: packages/extended_image_lite
   enhanced_cookie_jar:
     path: packages/enhanced_cookie_jar
-  re_highlight: ^0.0.3
   lunar: ^1.7.9  # 农历与节气（节日主题判定）
   share_plus: ^13.3.1
   cross_file: ^0.3.5+5
@@ -105,7 +104,6 @@ dependencies:
   mobile_scanner: ^7.5.0
   zxing2: ^0.2.4
   super_clipboard: ^0.9.1
-  html2md: ^1.3.2  # 剪贴板 HTML → markdown(富粘贴清洗层)
   gal: ^3.0.1
   pangutext:
     path: packages/pangutext
@@ -130,8 +128,8 @@ dependencies:
   sqlite3: ^3.9.1 # 插件任务与数据跨引擎事务
   flutter_local_notifications: ^23.0.2
   jovial_svg: ^1.1.31
-  # kroki.io mermaid 出图的 zlib+base64url 编码(纯 Dart,web 可用;
-  # 本已是 image 等包的传递依赖,显式声明)
+  mermaid_core: ^0.8.0
+  mermaid_flutter: ^0.8.0
   archive: ^4.7.1
   html: ^0.15.7
   extended_nested_scroll_view: ^6.2.1
@@ -193,6 +191,8 @@ dependencies:
   workmanager: ^0.10.10            # iOS BGTaskScheduler
 
   video_player: any
+  # 全屏 HDR 作用域直接引用本地补丁导出的 AndroidHdrSurfaceScope（实际实现由下方 dependency_overrides 指向）。
+  video_player_android: any
   # video_player 官方无 Windows/Linux 后端，两平台经 video_player_media_kit
   # 桥接到 media_kit(libmpv);移动端 + macOS 维持官方后端。
   video_player_media_kit: ^2.0.0
@@ -253,6 +253,24 @@ dependency_overrides:
   # battery_plus -> upower ^0.7.0 仍声明 dbus ^0.7.0，而 connectivity_plus ^7.3.2
   # 与 wakelock_plus ^1.8.2 已升级到 dbus ^0.8.0；且 Linux 端不调用 battery_plus。
   dbus: ^0.8.0
+  # Android ImageReader 纹理路径补齐 GLES 裁切与旋转过桥，避免走 SurfaceView 穿透模糊层与截断弹框。
+  # 详见 third_party/video_player_android/FLUXDO_PATCH.md 与 docs/android-video-crop.md。
+  video_player_android:
+    path: third_party/video_player_android
+  # ---------------------------------------------------------------------------
+  # 第三方包本地补丁覆写（自动生成于 .tooling/patched_packages/<包名>，不提交 Git）
+  # 首次克隆或切换分支后，请使用 `mise init` / `mise r sync` / `mise dev` / `mise test`，
+  # 或手动执行一次 `dart tool/package_patch.dart`，脚本会自动准备补丁包目录。
+  # 若直接运行 `flutter pub get` 报以下路径不存在，请先执行 `dart tool/package_patch.dart`。
+  # 原理、新增补丁与升级指南见 tool/package_patches/README.md。
+  # ---------------------------------------------------------------------------
+  # 为 AnimatedSvgPainter 开放通用渲染扩展钩子 SvgRenderExtension，
+  # 具体性能优化与滤镜逻辑由本仓 lib/services/svg_render_hooks.dart 维护。
+  full_svg_flutter:
+    path: .tooling/patched_packages/full_svg_flutter
+  # 静态 WebP 复用动图包的内容识别结果，按正文布局限制解码尺寸。
+  native_animated_image:
+    path: .tooling/patched_packages/native_animated_image
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -291,6 +309,7 @@ flutter:
     - assets/certs/
     - assets/polyfill/
     - assets/cook/
+    - assets/licenses/
     - assets/themes/
     - assets/fonts/catalog.json
     - assets/festivals/

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -55,14 +56,37 @@ class SiteWebViewRuntime {
     Future<void>? cancelled,
   }) => _resources.acquire(exclusive: exclusive, cancelled: cancelled);
 
+  /// 同源请求使用自有空白文档。无需运行论坛启动脚本，仍须等 Windows 独立环境就绪。
+  @visibleForTesting
+  Future<({
+    WebViewEnvironment? environment,
+    UnmodifiableListView<UserScript> userScripts,
+  })> prepareCreateResourcesForTesting({bool? isWindowsOverride}) async {
+    final winEnv = WindowsWebViewEnvironmentService.instance;
+    final useWindowsEnv = isWindowsOverride ?? winEnv.isSupported;
+    await Future.wait([
+      WebViewSettings.preloadScripts(),
+      if (useWindowsEnv) winEnv.initialize(),
+    ]);
+    final environment = useWindowsEnv ? winEnv.environment : null;
+    if (useWindowsEnv && environment == null) {
+      throw StateError(
+        'Windows WebView2 Environment 未就绪，拒绝在默认 profile 创建后台 WebView',
+      );
+    }
+    return (
+      environment: environment,
+      userScripts: WebViewSettings.initialScripts(),
+    );
+  }
+
   Future<SiteWebView> _create() async {
+    final prepared = await prepareCreateResourcesForTesting();
     final view = SiteWebView();
     view.webView = HeadlessInAppWebView(
-      webViewEnvironment: Platform.isWindows
-          ? WindowsWebViewEnvironmentService.instance.environment
-          : null,
+      webViewEnvironment: prepared.environment,
       initialSettings: WebViewSettings.headless,
-      initialUserScripts: WebViewSettings.compatPolyfillScripts,
+      initialUserScripts: prepared.userScripts,
       onReceivedServerTrustAuthRequest: (_, challenge) =>
           WebViewSettings.handleServerTrustAuthRequest(challenge),
       onWebViewCreated: (controller) {

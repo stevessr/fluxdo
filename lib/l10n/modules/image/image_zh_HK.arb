@@ -258,5 +258,7 @@
   "imageMask_catAccount": "賬號/私隱",
   "imageMask_catQrCode": "二維碼",
   "imageMask_catManual": "手動區域",
-  "imageMask_multiTapHint": "點擊縮圖可對單張圖片進行私隱打碼或編輯"
+  "imageMask_multiTapHint": "點擊縮圖可對單張圖片進行私隱打碼或編輯",
+  "image_pauseAnimation": "暫停動畫",
+  "image_playAnimation": "播放動畫"
 }

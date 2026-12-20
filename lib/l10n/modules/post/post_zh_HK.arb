@@ -113,14 +113,10 @@
   "post_replyToTopic": "回覆話題",
   "post_replyAsNewTopic": "回覆為關連的話題",
   "post_replyAsNewPrivateMessage": "回覆作為新訊息給同一收件人",
-  "post_continueDiscussion": "繼續 {postLink} 的討論:",
-  "@post_continueDiscussion": {
-    "placeholders": {
-      "postLink": {
-        "type": "String"
-      }
-    }
-  },
+  "post_switchReplyType": "切換回覆類型",
+  "post_replyAsLinkedTopic": "以連結話題回覆",
+  "post_replyAsLinkedTopicHint": "建立連結至此話題的新話題",
+  "post_continueDiscussion": "延續{link}的討論：",
   "post_replyToUser": "回覆 @{username}",
   "@post_replyToUser": {
     "placeholders": {

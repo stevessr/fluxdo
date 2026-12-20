@@ -301,11 +301,10 @@ class _GridImageTileState extends State<_GridImageTile> {
     // 登记解码参数:查看器缩略图占位同参重建 → 同 key 命中缓存
     final provider = ImageDecodeSpecMemo.remember(
       displayUrl,
-      ResizeImage(
+      resizeContentImage(
         discourseImageProvider(displayUrl),
-        width: cachePx,
-        height: cachePx,
-        policy: ResizeImagePolicy.fit,
+        width: cachePx.clamp(1, 1 << 16),
+        height: cachePx.clamp(1, 1 << 16),
       ),
     );
     return SizedBox(
@@ -319,7 +318,7 @@ class _GridImageTileState extends State<_GridImageTile> {
           heroTag: widget.heroTag,
           style: _gridStyle,
           flightImage: provider,
-          onTap: () => _openViewer(context, fullUrl),
+          onTap: () => _openViewer(context, fullUrl, displayUrl, provider),
           // RepaintBoundary:加载 spinner 动画/首绘隔离在格子内,
           // 不连带整个帖子 segment 每帧重绘
           child: RepaintBoundary(
@@ -365,7 +364,12 @@ class _GridImageTileState extends State<_GridImageTile> {
     );
   }
 
-  void _openViewer(BuildContext context, String resolvedFullUrl) {
+  void _openViewer(
+    BuildContext context,
+    String resolvedFullUrl,
+    String displayUrl,
+    ImageProvider provider,
+  ) {
     // 确保所有画廊图片都使用原图 URL
     final resolvedGalleryImages = widget.gridOriginalImages
         .map((url) => DiscourseImageUtils.getOriginalUrl(url))
@@ -381,7 +385,8 @@ class _GridImageTileState extends State<_GridImageTile> {
       context: context,
       imageUrl: DiscourseImageUtils.getOriginalUrl(resolvedFullUrl),
       heroTag: widget.heroTag,
-      thumbnailUrl: resolvedFullUrl,
+      thumbnailUrl: displayUrl,
+      thumbnailProvider: provider,
       galleryImages: resolvedGalleryImages,
       thumbnailUrls: widget.gridThumbnailImages,
       heroTags: widget.heroTags,

@@ -22,6 +22,7 @@ class DraftController {
     bool Function()? isConnected,
     this.onRemoteDraftChanged,
     this.currentEditorData,
+    this.canAdoptRemote,
   }) : _service = service ?? DiscourseService(),
        _localStore = localStore ?? LocalDraftStore(),
        _accountIdResolver =
@@ -41,6 +42,7 @@ class DraftController {
   final bool Function() _isConnected;
   final ValueChanged<DraftData>? onRemoteDraftChanged;
   final DraftData? Function()? currentEditorData;
+  final bool Function()? canAdoptRemote;
   StreamSubscription<bool>? _connection;
   Future<String?>? _accountIdFuture;
   static const _debounceDelay = Duration(seconds: 2);
@@ -105,7 +107,13 @@ class DraftController {
   }
 
   /// 在线时先核对云端；离线或请求失败时恢复本地未上传内容及缓存。
-  Future<Draft?> loadDraft({Future<Draft?>? preloadedDraftFuture}) async {
+  Future<Draft?> loadDraft({
+    Future<Draft?>? preloadedDraftFuture,
+    // 交接前最后一次尝试保存的正文。本地快照不可用时也能认出自己的云端回写。
+    DraftData? previousAttempt,
+    // 本地序号和指纹就绪后可接收交接期间的输入，云端核对仍能识别其他设备的修改。
+    VoidCallback? onLocalReady,
+  }) async {
     // 尽早接住预加载请求的异常，避免读取本地期间形成未处理 Future。
     var preloadFailed = false;
     final remote = preloadedDraftFuture?.then<Draft?>(
@@ -116,6 +124,9 @@ class DraftController {
       },
     );
     _loading = true;
+    if (previousAttempt != null) {
+      _lastAttemptFingerprint = previousAttempt.contentFingerprint;
+    }
     final revision = _revision;
     try {
       final local = await _readLocalDraft();
@@ -132,6 +143,7 @@ class DraftController {
           local.synced ? DraftSaveStatus.saved : DraftSaveStatus.local,
         );
       }
+      onLocalReady?.call();
       if (_isConnected()) {
         _remoteCheck = _checkRemote(
           preloaded: remote,
@@ -380,10 +392,20 @@ class DraftController {
       }
       // 富文本镜像有防抖；远端返回时再收一次当前正文，不能漏掉等待期间的输入。
       // 舍弃后编辑器仍保留旧正文，不能用它覆盖已排队的删除意图。
+      // 严格区分未传 currentEditorData（视为就绪）与回调返回 null（编辑器未就绪）。
+      var editorReady = true;
       if (!_loading && !_disposed && !_disabled && !_explicitDelete) {
-        final current = currentEditorData?.call();
-        if (current != null) _accept(current);
+        final reader = currentEditorData;
+        if (reader != null) {
+          final current = reader();
+          if (current != null) {
+            _accept(current);
+          } else {
+            editorReady = false;
+          }
+        }
       }
+      final adoptAllowed = editorReady && (canAdoptRemote?.call() ?? true);
       if (replaceLocal && revision != _revision) {
         _conflict = true;
         _needsRemoteCheck = true;
@@ -391,6 +413,28 @@ class DraftController {
         return;
       }
       final latest = _latestData;
+      if (!replaceLocal &&
+          !_loading &&
+          !_disposed &&
+          !_disabled &&
+          (!editorReady || (!_dirty && !adoptAllowed))) {
+        _needsRemoteCheck = true;
+        if (remote != null) {
+          final fingerprint = remote.data.contentFingerprint;
+          final acknowledged =
+              fingerprint == latest?.contentFingerprint ||
+              fingerprint == _lastSavedFingerprint ||
+              fingerprint == _lastAttemptFingerprint;
+          if (!acknowledged) {
+            _conflict = true;
+            _setStatus(DraftSaveStatus.conflict);
+          }
+        } else if (_lastSavedFingerprint != null && !_pendingDelete) {
+          _conflict = true;
+          _setStatus(DraftSaveStatus.conflict);
+        }
+        return;
+      }
       if (replaceLocal || (!_dirty && !_disabled && !_disposed)) {
         await _adoptRemote(remote);
         return;

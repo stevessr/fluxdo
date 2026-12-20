@@ -45,6 +45,7 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
   int _page = 0;
   bool _hasMore = true;
   bool _isLoadMoreFailed = false;
+  int _pagingGeneration = 0;
 
   int get currentPage => _page;
   bool get hasMore => _hasMore;
@@ -52,12 +53,14 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
   bool get isLoadingMore => state.isLoading && state.hasValue;
 
   void resetPagingState({int page = 0, bool hasMore = true}) {
+    _pagingGeneration++;
     _page = page;
     _hasMore = hasMore;
     _isLoadMoreFailed = false;
   }
 
   List<T> completePagedRefresh(PagedPage<T> page, {int pageNumber = 0}) {
+    _pagingGeneration++;
     _page = pageNumber;
     _hasMore = page.hasMore;
     _isLoadMoreFailed = false;
@@ -70,9 +73,10 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
   }) async {
     final requestRef = ref;
     resetPagingState(page: pageNumber);
+    final generation = _pagingGeneration;
     state = AsyncLoading<List<T>>();
     final result = await AsyncValue.guard(loadPage);
-    if (!requestRef.mounted) return;
+    if (!requestRef.mounted || generation != _pagingGeneration) return;
     state = result.whenData(
       (page) => completePagedRefresh(page, pageNumber: pageNumber),
     );
@@ -88,6 +92,7 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
 
     _isLoadMoreFailed = false;
     final requestRef = ref;
+    final generation = _pagingGeneration;
     final nextPage = _page + 1;
 
     // ignore: invalid_use_of_internal_member
@@ -95,7 +100,7 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
 
     try {
       final page = await loadPage(currentItems, nextPage);
-      if (!requestRef.mounted) return;
+      if (!requestRef.mounted || generation != _pagingGeneration) return;
       // A refresh or tab switch may have started while the request was pending.
       // Never publish an old page (or an old error) into the new selection.
       if (isCurrent != null && !isCurrent()) return;
@@ -105,10 +110,11 @@ mixin PagedAsyncNotifierMixin<T> on AsyncNotifier<List<T>> {
       }
       state = AsyncValue.data(page.items);
     } catch (_) {
-      if (!requestRef.mounted) return;
+      if (!requestRef.mounted || generation != _pagingGeneration) return;
       if (isCurrent != null && !isCurrent()) return;
       _isLoadMoreFailed = true;
-      state = AsyncValue.data(currentItems);
+      // 保留加载期间通过实时事件写入 state.value 的最新列表，避免用过期快照回滚。
+      state = AsyncValue.data(state.value ?? currentItems);
     }
   }
 

@@ -108,6 +108,10 @@ class CfChannelTraceReport {
       core.http != null &&
       webview.http != null;
 
+  /// Core 与 WebView 均成功到达 Cloudflare，但出口 IP 不一致（常见于动态出口、
+  /// 逐连接负载均衡或按进程分流）。
+  bool get hasExitIpMismatch => core.ok && webview.ok && sameIp == false;
+
   Map<String, dynamic> toJson() => {
     'triggerPath': triggerPath,
     if (triggerStatusCode != null) 'triggerStatusCode': triggerStatusCode,
@@ -119,6 +123,27 @@ class CfChannelTraceReport {
     'core': core.toJson(),
     'webview': webview.toJson(),
   };
+}
+
+/// 仅内存保存的本地诊断展示快照：界面可直接展示出口 IP 与耗时，
+/// 严禁直接序列化落盘或复制到外部（外部导出必须只使用 [report] 脱敏字段）。
+@immutable
+class CfChannelTraceDisplaySnapshot {
+  const CfChannelTraceDisplaySnapshot({
+    required this.report,
+    required this.measuredAt,
+    this.coreRawIp,
+    this.webViewRawIp,
+    this.coreLatencyMs,
+    this.webViewLatencyMs,
+  });
+
+  final CfChannelTraceReport report;
+  final DateTime measuredAt;
+  final String? coreRawIp;
+  final String? webViewRawIp;
+  final int? coreLatencyMs;
+  final int? webViewLatencyMs;
 }
 
 /// CF 验证放行但原生通道重试仍 403/429 时的后台对照探针（方案 A）。
@@ -148,22 +173,43 @@ class CfChannelTraceProbe {
   static const Duration cooldown = Duration(minutes: 15);
   static const Duration probeTimeout = Duration(seconds: 6);
 
-  final TraceChannelFetcher? _coreFetcher;
-  final TraceChannelFetcher? _webViewFetcher;
-  final bool Function()? _canProbeCore;
-  final DateTime Function() _now;
+  TraceChannelFetcher? _coreFetcher;
+  TraceChannelFetcher? _webViewFetcher;
+  bool Function()? _canProbeCore;
+  DateTime Function() _now;
 
   DateTime? _lastProbeAt;
-  Future<CfChannelTraceReport?>? _inflight;
+  Future<CfChannelTraceDisplaySnapshot?>? _inflight;
+  int _protocolClearGeneration = 0;
+  int _exitIpClearGeneration = 0;
 
   /// 最近一次检测到「同 IP 同机房但 HTTP 协议不一致」的对照报告。
   /// 供网络设置页展示提醒与一键开启主站协议对齐。
   final ValueNotifier<CfChannelTraceReport?> protocolMismatchNotifier =
       ValueNotifier<CfChannelTraceReport?>(null);
 
+  /// 最近一次检测到「Core 与 WebView 出口 IP 不一致」的对照报告。
+  /// 供拦截器提示原因与网络设置页展示提醒。
+  final ValueNotifier<CfChannelTraceReport?> exitIpMismatchNotifier =
+      ValueNotifier<CfChannelTraceReport?>(null);
+
+  /// 最近一次双通道对照的本地内存快照（含 UI 展示用明文 IP 与耗时，不落盘）。
+  final ValueNotifier<CfChannelTraceDisplaySnapshot?>
+  lastDisplaySnapshotNotifier = ValueNotifier<CfChannelTraceDisplaySnapshot?>(
+    null,
+  );
+
   void clearProtocolMismatch() {
+    _protocolClearGeneration++;
     if (protocolMismatchNotifier.value != null) {
       protocolMismatchNotifier.value = null;
+    }
+  }
+
+  void clearExitIpMismatch() {
+    _exitIpClearGeneration++;
+    if (exitIpMismatchNotifier.value != null) {
+      exitIpMismatchNotifier.value = null;
     }
   }
 
@@ -173,7 +219,37 @@ class CfChannelTraceProbe {
     int? triggerStatusCode,
     bool force = false,
   }) async {
-    if (_inflight != null) return null;
+    final snapshot = await _probeInternal(
+      triggerPath: triggerPath,
+      triggerStatusCode: triggerStatusCode,
+      force: force,
+      joinInflight: false,
+    );
+    return snapshot?.report;
+  }
+
+  /// 由网络诊断工具主动触发一次双通道对照：绕过冷却，并返回含耗时与本地展示 IP 的快照。
+  Future<CfChannelTraceDisplaySnapshot?> probeManually({
+    String triggerPath = '/network-settings/exit-check',
+  }) {
+    return _probeInternal(
+      triggerPath: triggerPath,
+      triggerStatusCode: null,
+      force: true,
+      joinInflight: true,
+    );
+  }
+
+  Future<CfChannelTraceDisplaySnapshot?> _probeInternal({
+    required String triggerPath,
+    required int? triggerStatusCode,
+    required bool force,
+    required bool joinInflight,
+  }) async {
+    final inflight = _inflight;
+    if (inflight != null) {
+      return joinInflight ? await inflight : null;
+    }
 
     final coreAvailable =
         _canProbeCore?.call() ?? NetCoreService.instance.isRunning;
@@ -200,17 +276,29 @@ class CfChannelTraceProbe {
     }
   }
 
-  Future<CfChannelTraceReport?> _runProbe({
+  Future<CfChannelTraceDisplaySnapshot?> _runProbe({
     required String triggerPath,
     required int? triggerStatusCode,
   }) async {
     try {
+      final protocolGen = _protocolClearGeneration;
+      final exitIpGen = _exitIpClearGeneration;
       final traceUri = Uri.parse(AppConstants.baseUrl).resolve('/cdn-cgi/trace');
-      final coreFuture = (_coreFetcher ?? _fetchViaCore)(traceUri);
-      final webViewFuture = (_webViewFetcher ?? _fetchViaWebView)(traceUri);
-      final results = await Future.wait([coreFuture, webViewFuture]);
-      final coreRaw = results[0];
-      final webViewRaw = results[1];
+      Future<(CfTraceRawResult, int)> timed(
+        TraceChannelFetcher fetcher,
+      ) async {
+        final sw = Stopwatch()..start();
+        final res = await fetcher(traceUri);
+        sw.stop();
+        return (res, sw.elapsedMilliseconds);
+      }
+
+      final results = await Future.wait([
+        timed(_coreFetcher ?? _fetchViaCore),
+        timed(_webViewFetcher ?? _fetchViaWebView),
+      ]);
+      final (coreRaw, coreLatencyMs) = results[0];
+      final (webViewRaw, webViewLatencyMs) = results[1];
 
       final coreFields = coreRaw.ok ? parseTraceBody(coreRaw.body) : const <String, String>{};
       final webViewFields = webViewRaw.ok ? parseTraceBody(webViewRaw.body) : const <String, String>{};
@@ -233,14 +321,28 @@ class CfChannelTraceProbe {
         sameKex: _compare(coreSummary.kex, webViewSummary.kex),
       );
       _logReport(report);
-      if (report.hasHttpProtocolMismatch) {
-        protocolMismatchNotifier.value = report;
-      } else if (report.core.ok &&
-          report.webview.ok &&
-          report.sameHttp == true) {
-        clearProtocolMismatch();
+      final snapshot = CfChannelTraceDisplaySnapshot(
+        report: report,
+        measuredAt: _now(),
+        coreRawIp: coreIp,
+        webViewRawIp: webViewIp,
+        coreLatencyMs: coreLatencyMs,
+        webViewLatencyMs: webViewLatencyMs,
+      );
+      lastDisplaySnapshotNotifier.value = snapshot;
+      // 仅当双通道均成功采样且采样期间未被外部显式清除时，以最新结果同步两类提醒，
+      // 避免在途旧采样回写已清除告警，也避免旧协议提醒与新出口提醒同时残留。
+      if (report.core.ok && report.webview.ok) {
+        if (_protocolClearGeneration == protocolGen) {
+          protocolMismatchNotifier.value =
+              report.hasHttpProtocolMismatch ? report : null;
+        }
+        if (_exitIpClearGeneration == exitIpGen) {
+          exitIpMismatchNotifier.value =
+              report.hasExitIpMismatch ? report : null;
+        }
       }
-      return report;
+      return snapshot;
     } catch (e) {
       debugPrint('[CfTraceProbe] 对照采样异常（已忽略）: ${e.runtimeType}');
       return null;
@@ -421,9 +523,30 @@ class CfChannelTraceProbe {
   }
 
   @visibleForTesting
+  void configureForTesting({
+    TraceChannelFetcher? coreFetcher,
+    TraceChannelFetcher? webViewFetcher,
+    bool Function()? canProbeCore,
+    DateTime Function()? now,
+  }) {
+    _coreFetcher = coreFetcher;
+    _webViewFetcher = webViewFetcher;
+    _canProbeCore = canProbeCore;
+    if (now != null) _now = now;
+  }
+
+  @visibleForTesting
   void resetForTesting() {
+    _coreFetcher = null;
+    _webViewFetcher = null;
+    _canProbeCore = null;
+    _now = DateTime.now;
     _lastProbeAt = null;
     _inflight = null;
+    _protocolClearGeneration = 0;
+    _exitIpClearGeneration = 0;
     protocolMismatchNotifier.value = null;
+    exitIpMismatchNotifier.value = null;
+    lastDisplaySnapshotNotifier.value = null;
   }
 }

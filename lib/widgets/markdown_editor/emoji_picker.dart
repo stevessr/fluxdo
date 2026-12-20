@@ -7,13 +7,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/emoji.dart';
 import '../../providers/discourse_providers.dart';
-import '../common/styled_emoji_image.dart';
+import '../../services/emoji_handler.dart';
+import '../../services/discourse_cache_manager.dart';
 import '../../utils/dialog_utils.dart';
+import '../common/scroll_image_loader.dart';
 import 'picker_search_header.dart';
 
 import 'package:m3e_ui/m3e_ui.dart';
 
-import '../../l10n/s.dart';
+import '../../../../../l10n/s.dart';
 
 /// 常用表情的 Key
 const String _recentEmojisKey = 'recent_emojis';
@@ -472,7 +474,6 @@ class _EmojiPickerState extends ConsumerState<EmojiPicker>
                                 emojiGroups[groupKeys[groupIndex]]!.first;
                             icon = _EmojiCell(
                               name: firstEmoji.name,
-                              serverUrl: firstEmoji.url,
                               width: 24,
                               height: 24,
                               decodeSize: 48,
@@ -594,11 +595,7 @@ class _EmojiPickerState extends ConsumerState<EmojiPicker>
           message: ':${emoji.name}:',
           child: Padding(
             padding: const EdgeInsets.all(4.0),
-            child: _EmojiCell(
-              name: emoji.name,
-              serverUrl: emoji.url,
-              decodeSize: 64,
-            ),
+            child: _EmojiCell(name: emoji.name, decodeSize: 64),
           ),
         ),
       ),
@@ -638,29 +635,44 @@ extension StringExtension on String {
 class _EmojiCell extends StatelessWidget {
   const _EmojiCell({
     required this.name,
-    this.serverUrl,
     required this.decodeSize,
     this.width,
     this.height,
   });
 
   final String name;
-  final String? serverUrl;
   final int decodeSize;
   final double? width;
   final double? height;
 
   @override
   Widget build(BuildContext context) {
-    return StyledEmojiImage(
-      name: name,
-      serverUrl: serverUrl,
+    return Image(
+      image: ResizeImage(
+        emojiImageProvider(EmojiHandler().getEmojiUrl(name)),
+        width: decodeSize,
+        height: decodeSize,
+        policy: ResizeImagePolicy.fit,
+      ),
       width: width,
       height: height,
       fit: BoxFit.contain,
       gaplessPlayback: true,
-      showPlaceholder: true,
-      errorFallback: SizedBox(width: width, height: height),
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded || frame != null) return child;
+        ScrollImageLoader.pending(context);
+        return DecoratedBox(
+          decoration: ShapeDecoration(
+            color: Theme.of(context).colorScheme.onSurfaceVariant
+                .withValues(alpha: 0.06),
+            shape: RoundedSuperellipseBorder(
+              borderRadius: context.shapes.borderRadius(8),
+            ),
+          ),
+          child: SizedBox(width: width, height: height),
+        );
+      },
+      errorBuilder: (_, _, _) => SizedBox(width: width, height: height),
     );
   }
 }
@@ -770,11 +782,7 @@ class _EmojiSearchViewState extends State<_EmojiSearchView> {
                         message: ':${emoji.name}:',
                         child: Padding(
                           padding: const EdgeInsets.all(4.0),
-                          child: _EmojiCell(
-                            name: emoji.name,
-                            serverUrl: emoji.url,
-                            decodeSize: 64,
-                          ),
+                          child: _EmojiCell(name: emoji.name, decodeSize: 64),
                         ),
                       ),
                     );
@@ -915,11 +923,7 @@ class _EmojiSearchSheetState extends State<_EmojiSearchSheet> {
                           message: ':${emoji.name}:',
                           child: Padding(
                             padding: const EdgeInsets.all(4.0),
-                            child: _EmojiCell(
-                              name: emoji.name,
-                              serverUrl: emoji.url,
-                              decodeSize: 80,
-                            ),
+                            child: _EmojiCell(name: emoji.name, decodeSize: 80),
                           ),
                         ),
                       );

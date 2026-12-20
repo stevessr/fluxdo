@@ -184,7 +184,7 @@ class CurrentUserNotifier extends AsyncNotifier<User?> {
       }
     }
 
-    final hasToken = await service.isLoggedIn(requestGeneration: generation);
+    final hasToken = await service.isLoggedIn();
     if (!AuthSession().isValid(generation)) return null;
     if (revision != _identityRevision) return state.value;
     if (!hasToken) {

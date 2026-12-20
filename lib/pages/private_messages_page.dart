@@ -353,7 +353,7 @@ class _PrivateMessagesPageState extends ConsumerState<PrivateMessagesPage>
                   ],
                 ),
         ),
-        body: TabBarView(
+        body: DirectionalTabBarView(
           controller: _tabController,
           physics: _selectionMode ? const NeverScrollableScrollPhysics() : null,
           children: [

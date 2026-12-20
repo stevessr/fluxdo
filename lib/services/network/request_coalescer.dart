@@ -78,6 +78,8 @@ class RequestCoalescer {
         spec.allowRedirectSetCookie ||
         spec.skipCfChallenge ||
         spec.skipCfBlock ||
+        spec.preferFreshConnection ||
+        spec.avoidConnectionId != null ||
         spec.callTimeout != null) {
       return false;
     }
@@ -276,7 +278,9 @@ class RequestCoalescer {
     final gen = _sessionGenerationProvider();
     final canonicalUri = _canonicalizeUri(options.uri);
     final canonicalHeaders = _canonicalizeHeaders(options.headers);
-    return '$gen|${options.responseType.name}|$canonicalUri|$canonicalHeaders';
+    final connectUs = options.connectTimeout?.inMicroseconds ?? -1;
+    final receiveUs = options.receiveTimeout?.inMicroseconds ?? -1;
+    return '$gen|${options.responseType.name}|$connectUs|$receiveUs|$canonicalUri|$canonicalHeaders';
   }
 
   static String _canonicalizeUri(Uri uri) {

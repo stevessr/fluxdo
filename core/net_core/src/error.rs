@@ -24,6 +24,18 @@ fn causes<'a>(
     })
 }
 
+pub(crate) fn is_route_unreachable(error: &(dyn StdError + 'static)) -> bool {
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
+    causes(error).any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                NetworkUnreachable | HostUnreachable | AddrNotAvailable
+            ) || matches!(error.raw_os_error(), Some(10049 | 10051 | 10065))
+        })
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Http2FailureKind {
@@ -49,9 +61,26 @@ pub struct Http2Failure {
     pub initiator: Option<&'static str>,
 }
 
+pub(crate) fn is_h2_keep_alive_timeout(error: &(dyn StdError + 'static)) -> bool {
+    causes(error).any(|cause| {
+        cause
+            .downcast_ref::<rama_http_core::Error>()
+            .is_some_and(rama_http_core::Error::is_keep_alive_timeout)
+    })
+}
+
 impl Http2Failure {
     pub fn from_error(error: &(dyn StdError + 'static)) -> Option<Self> {
-        let error = causes(error).find_map(|cause| cause.downcast_ref::<h2::Error>())?;
+        let Some(error) = causes(error).find_map(|cause| cause.downcast_ref::<h2::Error>()) else {
+            return is_h2_keep_alive_timeout(error).then(|| Self {
+                kind: Http2FailureKind::Io,
+                stream_id: None,
+                last_stream_id: None,
+                reason_code: None,
+                reason: Some("KEEP_ALIVE_TIMEOUT".to_owned()),
+                initiator: Some("local"),
+            });
+        };
         Some(Self {
             stream_id: error.stream_id(),
             last_stream_id: None,
@@ -157,13 +186,70 @@ pub(crate) fn breaks_connection(error: &(dyn StdError + 'static)) -> bool {
     })
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// 实际出站连接的目标端点（供连接监控与故障诊断展示，不含代理凭据）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PeerEndpoint {
+    /// 目标服务器 `IP:Port`（直连或固定 IP 经代理时有值；普通代理按域名转发时由代理侧解析，为 `None`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
+    /// 是否经应用内代理或系统代理出站。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_proxy: bool,
+    /// 经代理出站时所连代理端点（`host:port` 或解析后的 `IP:Port`，不含凭据）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<String>,
+}
+
+impl PeerEndpoint {
+    pub fn direct(addr: std::net::SocketAddr) -> Self {
+        Self {
+            remote_addr: Some(addr.to_string()),
+            via_proxy: false,
+            proxy_addr: None,
+        }
+    }
+
+    pub fn proxy(proxy_addr: String, remote_addr: Option<std::net::SocketAddr>) -> Self {
+        Self {
+            remote_addr: remote_addr.map(|addr| addr.to_string()),
+            via_proxy: true,
+            proxy_addr: Some(proxy_addr),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.remote_addr.is_none() && !self.via_proxy && self.proxy_addr.is_none()
+    }
+
+    pub fn address_family(&self) -> &'static str {
+        if let Some(addr) = self.remote_addr.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+                return if socket.is_ipv6() { "ipv6" } else { "ipv4" };
+            }
+            if addr.starts_with('[') || addr.find(':') != addr.rfind(':') {
+                return "ipv6";
+            }
+            return "ipv4";
+        }
+        if self.via_proxy { "proxy" } else { "unknown" }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TransportFailure {
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub connection_id: u64,
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub http_version: &'static str,
     pub reused: bool,
     /// 对应连接已被禁止复用；即使池中已经换成新连接，此处仍为 true。
     pub connection_evicted: bool,
+    #[serde(flatten)]
+    pub peer: PeerEndpoint,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http2: Option<Http2Failure>,
 }
@@ -332,6 +418,36 @@ impl NetError {
             @ (Self::Timeout | Self::ReceiveTimeout | Self::SendTimeout | Self::Cancelled) => other,
         }
     }
+
+    /// 为建连或握手阶段的失败附带最近尝试的远端端点，保持原有错误分类不变。
+    pub fn with_peer(self, peer: PeerEndpoint) -> Self {
+        if peer.is_empty() || matches!(self, Self::Cancelled) {
+            return self;
+        }
+        match self {
+            Self::Transport(mut error) => {
+                if error.details.peer.is_empty() {
+                    error.details.peer = peer;
+                }
+                Self::Transport(error)
+            }
+            other => {
+                let kind = other.kind();
+                Self::Transport(TransportError::new(
+                    Box::new(other),
+                    TransportFailure {
+                        connection_id: 0,
+                        http_version: "",
+                        reused: false,
+                        connection_evicted: false,
+                        peer,
+                        http2: None,
+                    },
+                    kind,
+                ))
+            }
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, NetError>;
@@ -432,9 +548,21 @@ mod tests {
             http_version: "2.0",
             reused: true,
             connection_evicted: false,
+            peer: PeerEndpoint::direct("192.0.2.10:443".parse().unwrap()),
             http2: Http2Failure::from_error(&source),
         };
         let expected = serde_json::to_value(&details).unwrap();
+        assert_eq!(expected["remote_addr"], "192.0.2.10:443");
+        assert!(expected.get("via_proxy").is_none());
+
+        let pre_connect = NetError::Timeout
+            .with_peer(PeerEndpoint::proxy("127.0.0.1:7890".into(), None));
+        assert_eq!(pre_connect.kind(), "timeout");
+        let pre_json = serde_json::to_value(pre_connect.transport().unwrap()).unwrap();
+        assert!(pre_json.get("connection_id").is_none());
+        assert!(pre_json.get("http_version").is_none());
+        assert_eq!(pre_json["via_proxy"], true);
+        assert_eq!(pre_json["proxy_addr"], "127.0.0.1:7890");
         let error = NetError::from(TransportError::new(Box::new(source), details, "io"));
         let copy = error.replicate().with_context("测试请求上下文");
         assert!(copy.diagnostic_message().contains("测试请求上下文"));
@@ -473,5 +601,30 @@ mod tests {
         }
         let error = NetError::response_body(Box::new(Cycle));
         assert_eq!(error.diagnostic_message(), "IO error: cycle");
+    }
+
+    #[test]
+    fn peer_endpoint_reports_address_family() {
+        assert_eq!(
+            PeerEndpoint::direct("198.18.0.31:443".parse().unwrap()).address_family(),
+            "ipv4"
+        );
+        assert_eq!(
+            PeerEndpoint::direct("[2001:2::31]:443".parse().unwrap()).address_family(),
+            "ipv6"
+        );
+        assert_eq!(
+            PeerEndpoint::proxy("127.0.0.1:7890".into(), None).address_family(),
+            "proxy"
+        );
+        assert_eq!(
+            PeerEndpoint::proxy(
+                "127.0.0.1:7890".into(),
+                Some("[2606:4700::1]:443".parse().unwrap())
+            )
+            .address_family(),
+            "ipv6"
+        );
+        assert_eq!(PeerEndpoint::default().address_family(), "unknown");
     }
 }

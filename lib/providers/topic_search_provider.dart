@@ -74,23 +74,29 @@ class TopicSearchState {
 /// 话题内搜索 Notifier
 class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
   final Ref _ref;
+  int _requestGeneration = 0;
 
   TopicSearchNotifier(this._ref, int topicId)
     : super(TopicSearchState(topicId: topicId));
 
   /// 进入搜索模式
   void enterSearchMode() {
+    if (!mounted) return;
     state = state.copyWith(isSearchMode: true);
   }
 
   /// 退出搜索模式，清除搜索状态
   void exitSearchMode() {
+    if (!mounted) return;
+    _requestGeneration++;
     state = TopicSearchState(topicId: state.topicId);
   }
 
   /// 执行搜索
   Future<void> search(String query) async {
+    if (!mounted) return;
     final trimmedQuery = query.trim();
+    final generation = ++_requestGeneration;
 
     state = state.copyWith(
       query: trimmedQuery,
@@ -103,6 +109,7 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
     );
 
     if (trimmedQuery.isEmpty) {
+      if (!mounted || generation != _requestGeneration) return;
       state = state.copyWith(isLoading: false);
       return;
     }
@@ -122,6 +129,7 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
         page: 1,
         typeFilter: 'topic',
       );
+      if (!mounted || generation != _requestGeneration) return;
 
       state = state.copyWith(
         results: result.posts,
@@ -129,12 +137,14 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
         isLoading: false,
       );
     } catch (e) {
+      if (!mounted || generation != _requestGeneration) return;
       state = state.copyWith(isLoading: false, error: e.toString());
     }
   }
 
   /// 加载更多结果
   Future<void> loadMore() async {
+    if (!mounted) return;
     if (state.isLoading ||
         !state.hasMore ||
         state.query.isEmpty ||
@@ -142,6 +152,7 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
       return;
     }
 
+    final generation = _requestGeneration;
     final nextPage = state.page + 1;
     state = state.copyWith(
       isLoading: true,
@@ -165,6 +176,7 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
         page: nextPage,
         typeFilter: 'topic',
       );
+      if (!mounted || generation != _requestGeneration) return;
 
       state = state.copyWith(
         results: [...state.results, ...result.posts],
@@ -172,6 +184,7 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
         isLoading: false,
       );
     } catch (e) {
+      if (!mounted || generation != _requestGeneration) return;
       state = state.copyWith(
         isLoading: false,
         page: state.page - 1,
@@ -182,15 +195,15 @@ class TopicSearchNotifier extends StateNotifier<TopicSearchState> {
   }
 
   Future<void> retryLoadMore() async {
-    if (!state.isLoadMoreFailed) return;
+    if (!mounted || !state.isLoadMoreFailed) return;
     state = state.copyWith(isLoadMoreFailed: false, clearError: true);
     await loadMore();
   }
 }
 
 /// 话题内搜索 Provider
-/// 使用 family 参数区分不同话题
-final topicSearchProvider =
-    StateNotifierProvider.family<TopicSearchNotifier, TopicSearchState, int>(
-      (ref, topicId) => TopicSearchNotifier(ref, topicId),
-    );
+/// 使用 autoDispose.family 区分不同话题，话题详情页关闭后自动释放搜索结果与状态。
+final topicSearchProvider = StateNotifierProvider.autoDispose
+    .family<TopicSearchNotifier, TopicSearchState, int>(
+  (ref, topicId) => TopicSearchNotifier(ref, topicId),
+);

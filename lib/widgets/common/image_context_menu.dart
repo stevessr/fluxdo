@@ -13,6 +13,7 @@ import '../../services/toast_service.dart';
 import 'app_bottom_sheet.dart';
 import 'image_lift_menu.dart';
 import '../../utils/quote_builder.dart';
+import '../content/animated_svg_view.dart';
 import '../content/discourse_html_content/image_utils.dart';
 import '../content/image_refresh_scope.dart';
 import '../content/svg_view.dart';
@@ -51,6 +52,8 @@ class ImageContextMenu {
     VoidCallback? onRecognize,
     VoidCallback? onTranslate,
     String? editLabel,
+    String? editHint,
+    Widget? sheetFooter,
     // 引用/复制引用用的 markdown(理想情况是 `![alt](upload://sha1.ext)`,
     // 对齐 Web 端「复制引用」原样保留图片格式的行为)。为 null 时(如
     // cooked 里找不到匹配 img)降级用 `![image](CDN 完整 URL)`。
@@ -139,7 +142,7 @@ class ImageContextMenu {
         return;
       }
     }
-    _showSheet(context, actions);
+    _showSheet(context, actions, editHint: editHint, footer: sheetFooter);
   }
 
   static List<_ImageAction> _imageActions({
@@ -159,7 +162,22 @@ class ImageContextMenu {
     VoidCallback? onTranslate,
     String? editLabel,
   }) {
+    final svgAnimation = AnimatedSvgPlaybackRegistry.lookup(
+      originalUrl,
+      fallbackUrl: imageUrl,
+    );
     return [
+      if (svgAnimation != null)
+        _ImageAction(
+          'toggleSvgAnimation',
+          svgAnimation.isPlaying
+              ? Symbols.pause_circle_rounded
+              : Symbols.play_circle_rounded,
+          svgAnimation.isPlaying
+              ? S.current.image_pauseAnimation
+              : S.current.image_playAnimation,
+          svgAnimation.toggle,
+        ),
       if (onEdit != null)
         _ImageAction(
           'edit',
@@ -268,23 +286,33 @@ class ImageContextMenu {
     ];
   }
 
-  static void _showSheet(BuildContext context, List<_ImageAction> actions) {
+  static void _showSheet(
+    BuildContext context,
+    List<_ImageAction> actions, {
+    String? editHint,
+    Widget? footer,
+  }) {
     AppBottomSheet.show(
       context: context,
       contentPadding: EdgeInsets.zero,
       builder: (ctx) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
+        return ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
           children: [
             for (final action in actions)
               ListTile(
                 leading: Icon(action.icon),
                 title: Text(action.label),
+                subtitle: action.id == 'edit' && editHint != null
+                    ? Text(editHint)
+                    : null,
                 onTap: () {
                   Navigator.pop(ctx);
                   action.run();
                 },
               ),
+            ?footer,
           ],
         );
       },

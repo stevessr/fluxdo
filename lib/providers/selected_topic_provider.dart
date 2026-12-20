@@ -631,14 +631,14 @@ final selectedProfilePaneProvider = SelectedTopicProvider((ref) {
 /// (资料页可叠开多个:话题里点头像→资料→再开别人资料)。资料页
 /// 自己是宿主:宽屏点话题/回复列表进右栏,缩窄投影,窄屏真路由。
 /// 嵌入形态(在别的宿主栈里)不用它——压宿主的栈。
-final selectedUserProfilePaneProvider =
-    StateNotifierProvider.family<
-      SelectedTopicNotifier,
-      SelectedTopicState,
-      String
-    >((ref, _) {
-      return SelectedTopicNotifier();
-    });
+/// autoDispose：宿主资料页退出后自动释放对应 username 栈实例，避免长期累积。
+final selectedUserProfilePaneProvider = StateNotifierProvider.autoDispose.family<
+  SelectedTopicNotifier,
+  SelectedTopicState,
+  String
+>((ref, _) {
+  return SelectedTopicNotifier();
+});
 
 /// 搜索页自己的平行视界导航栈，与首页话题、私信历史完全隔离。
 final selectedSearchProvider = SelectedTopicProvider((ref) {
@@ -682,29 +682,25 @@ final selectedFollowPaneProvider = SelectedTopicProvider((ref) {
 });
 
 /// 分类话题页右栏的平行视界栈,按 categoryId family 隔离(分类页可
-/// 叠开多个:话题里点分类→再点别的分类,共享单例会互相踩栈)。普通
-/// family 而非 autoDispose:宿主组件链(PaneHost/投影 scope)吃的是
-/// SelectedTopicProvider(non-autodispose)类型;残留代价只是每个访问
-/// 过的分类一个空栈对象。同一分类叠开两层共享一份栈,极罕见,
-/// clearOnInit 兜底。
-final selectedCategoryPaneProvider =
-    StateNotifierProvider.family<
-      SelectedTopicNotifier,
-      SelectedTopicState,
-      int
-    >((ref, _) {
-      return SelectedTopicNotifier();
-    });
+/// 叠开多个:话题里点分类→再点别的分类,共享单例会互相踩栈)。
+/// autoDispose：宿主分类页关闭后自动销毁回收，同一分类叠开两层由宿主引用计数
+/// 与 clearOnInit 兜底。
+final selectedCategoryPaneProvider = StateNotifierProvider.autoDispose.family<
+  SelectedTopicNotifier,
+  SelectedTopicState,
+  int
+>((ref, _) {
+  return SelectedTopicNotifier();
+});
 
-/// 标签话题页右栏的平行视界栈(按 tagName family 隔离,见分类页注释)。
-final selectedTagPaneProvider =
-    StateNotifierProvider.family<
-      SelectedTopicNotifier,
-      SelectedTopicState,
-      String
-    >((ref, _) {
-      return SelectedTopicNotifier();
-    });
+/// 标签话题页右栏的平行视界栈(按 tagName family 隔离,宿主关闭后自动释放)。
+final selectedTagPaneProvider = StateNotifierProvider.autoDispose.family<
+  SelectedTopicNotifier,
+  SelectedTopicState,
+  String
+>((ref, _) {
+  return SelectedTopicNotifier();
+});
 
 /// 窄屏临时路由携带的平行视界恢复上下文。
 class FullScreenPaneRestoreScope extends InheritedWidget {
@@ -898,5 +894,7 @@ typedef DetailScrollPositionKey = ({int topicId, String instanceId});
 ///
 /// 必须与 [topicDetailProvider] 一样按 `(topicId, instanceId)` 隔离；只按
 /// topicId 会让同一话题的不同平行视界层互相覆盖位置。
-final detailScrollPositionProvider =
-    StateProvider.family<int?, DetailScrollPositionKey>((ref, key) => null);
+/// autoDispose：由对应的 [topicDetailProvider] 监听保活（含 30s 宽限期），
+/// 详情页彻底销毁后自动释放 UUID 实例键，避免永久累积。
+final detailScrollPositionProvider = StateProvider.autoDispose
+    .family<int?, DetailScrollPositionKey>((ref, key) => null);

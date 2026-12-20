@@ -77,7 +77,7 @@ class UserApiKeyService {
 
   DateTime? _lastSelfHealFailureAt;
   Future<Map<String, dynamic>?>? _activeSelfHeal;
-  int? _activeSelfHealGeneration;
+  int? _selfHealGeneration;
 
   // ---------- 存储 ----------
 
@@ -505,7 +505,6 @@ class UserApiKeyService {
   Future<String?> requestOtp(Dio dio, {int? requestGeneration}) async {
     final generation = requestGeneration ?? AuthSession().generation;
     bool isCurrent() => AuthSession().isValid(generation);
-
     final apiKey = await readApiKey();
     if (!isCurrent()) return null;
     if (apiKey == null || apiKey.isEmpty) return null;
@@ -513,6 +512,7 @@ class UserApiKeyService {
     if (!isCurrent()) return null;
 
     try {
+      if (!AuthSession().isValid(generation)) return null;
       final response = await dio.post(
         '/user-api-key/otp',
         data: {
@@ -558,6 +558,7 @@ class UserApiKeyService {
       }
       return otp;
     } on DioException catch (e) {
+      if (!AuthSession().isValid(generation)) return null;
       final status = e.response?.statusCode;
       if (!isCurrent()) return null;
       // 403 = key 已撤销 / scope 不足 / 用户组不满足,key 已不可用则清除
@@ -690,28 +691,28 @@ class UserApiKeyService {
   /// 单飞 + 失败冷却,不会并发或高频打服务端。
   Future<Map<String, dynamic>?> selfHeal(Dio dio, {int? requestGeneration}) {
     final generation = requestGeneration ?? AuthSession().generation;
+    // 自愈涉及多次请求，切换账号后不能复用旧任务或旧账号的冷却时间。
+    if (_selfHealGeneration != generation) {
+      _activeSelfHeal = null;
+      _lastSelfHealFailureAt = null;
+      _selfHealGeneration = generation;
+    }
     final inFlight = _activeSelfHeal;
-    if (inFlight != null && _activeSelfHealGeneration == generation) {
+    if (inFlight != null && _selfHealGeneration == generation) {
       return inFlight;
     }
 
     final future = _selfHealImpl(dio, generation);
     _activeSelfHeal = future;
-    _activeSelfHealGeneration = generation;
-    future.whenComplete(() {
-      if (identical(_activeSelfHeal, future)) {
-        _activeSelfHeal = null;
-        _activeSelfHealGeneration = null;
-      }
+    return future.whenComplete(() {
+      if (identical(_activeSelfHeal, future)) _activeSelfHeal = null;
     });
-    return future;
   }
 
   Future<Map<String, dynamic>?> _selfHealImpl(Dio dio, int generation) async {
     bool isCurrent() => AuthSession().isValid(generation);
 
-    if (!await hasKey()) return null;
-    if (!isCurrent()) return null;
+    if (!await hasKey() || !isCurrent()) return null;
 
     final lastFailure = _lastSelfHealFailureAt;
     if (lastFailure != null &&

@@ -78,6 +78,9 @@ class TopicCardLayout {
   final List<(Offset, ui.Paragraph)> extraTexts = [];
 
   // ── 几何 ────────────────────────────────────────────────────
+  /// 是否存在色带(独立于 [band] 段落实例,确保缓存复用已释放布局重挂载时
+  /// build 期仍能正确判断是否需要外层圆角裁剪)。
+  bool hasBand = false;
   double bandHeight = 0;
   double cardHeight = 0; // 含底部 8px 卡间距
   Rect avatarRect = Rect.zero;
@@ -119,9 +122,161 @@ class TopicCardLayout {
   /// 渲染对象据此感知 "同一 layout 实例内容变了"(identical 判不出),触发重布局。
   int revision = 0;
 
+  /// 在屏持有者计数(如挂载中的渲染对象)。
+  ///
+  /// 计数 > 0 时缓存淘汰 / 覆写 / [evictAll] / [dispose] 只打标延后,
+  /// 等最后一个持有者 [release] 时再真正释放内部全部 [ui.Paragraph],
+  /// 避免正在屏幕绘制的渲染对象出现 Use-After-Free。
+  int _refCount = 0;
+  bool _pendingDispose = false;
+  bool _disposed = false;
+
+  /// 是否已完成全部原生 [ui.Paragraph] 资源的释放。
+  bool get isDisposed => _disposed;
+
+  /// 测试诊断:当前活跃持有者计数。
+  @visibleForTesting
+  int get debugRefCount => _refCount;
+
+  /// 测试诊断:当前全局缓存条目数。
+  @visibleForTesting
+  static int get debugCacheLength => _cache.length;
+
+  /// 测试用:覆写时间求值闭包以确定性验证 [refreshTime] 原地重排。
+  @visibleForTesting
+  void debugOverrideTimeResolverForTesting(String Function() resolver) {
+    _resolveTimeStr = resolver;
+  }
+
+  static final Set<void Function(TopicCardLayout)>
+  _beforeParagraphDisposeListeners = {};
+
+  /// 注册段落即将释放前的同步回调(供字形预烤器在释放前清空待录制队列,
+  /// 避免异步光栅线程访问已释放的 [ui.Paragraph])。
+  static void addBeforeParagraphDisposeListener(
+    void Function(TopicCardLayout layout) listener,
+  ) {
+    _beforeParagraphDisposeListeners.add(listener);
+  }
+
+  /// 移除通过 [addBeforeParagraphDisposeListener] 注册的回调。
+  static void removeBeforeParagraphDisposeListener(
+    void Function(TopicCardLayout layout) listener,
+  ) {
+    _beforeParagraphDisposeListeners.remove(listener);
+  }
+
+  static void _notifyBeforeParagraphDispose(TopicCardLayout layout) {
+    if (_beforeParagraphDisposeListeners.isEmpty) return;
+    for (final listener in _beforeParagraphDisposeListeners.toList()) {
+      listener(layout);
+    }
+  }
+
+  /// 声明开始持有本排版实例(须与 [release] 成对调用)。
+  ///
+  /// 若本实例离屏期间已被缓存逐出并释放了底层 [ui.Paragraph](例如列表页的
+  /// Widget 缓存跨卸载复用同一实例),此处会按上次有效排版宽原地重建原生段落
+  /// 并递增持有计数;同时保留待释放标记,下次归零卸载时仍会立即释放原生堆。
+  void acquire() {
+    if (_disposed) {
+      _revive();
+    }
+    _refCount++;
+  }
+
+  void _revive() {
+    final relayout = _doLayout;
+    if (relayout == null) return;
+    relayout(layoutWidth >= 40 ? layoutWidth : 360);
+    _disposed = false;
+    revision++;
+  }
+
+  /// 归还持有权;若本实例已离队/待释放且无其余持有者,立即释放全部原生段落。
+  void release() {
+    if (_refCount > 0) {
+      _refCount--;
+    }
+    _disposeIfIdle();
+  }
+
+  /// 集中释放内部全部原生 [ui.Paragraph] 资源(安全幂等)。
+  ///
+  /// 若当前仍有活跃持有者(例如在屏渲染对象),会推迟到最后一个持有者
+  /// [release] 后释放;若仍在全局缓存中,会同步移出缓存防止后续命中已释放实例。
+  void dispose() {
+    if (identical(_cache[key], this)) {
+      _cache.remove(key);
+    }
+    _pendingDispose = true;
+    _disposeIfIdle();
+  }
+
+  void _evictFromCache() {
+    _pendingDispose = true;
+    _disposeIfIdle();
+  }
+
+  void _disposeIfIdle() {
+    if (_disposed || !_pendingDispose || _refCount > 0) return;
+    _disposed = true;
+    _disposeParagraphs();
+  }
+
+  bool get _hasAnyParagraph =>
+      band != null ||
+      title != null ||
+      excerpt != null ||
+      author != null ||
+      time != null ||
+      catTags != null ||
+      stats != null ||
+      titleIcons.isNotEmpty ||
+      bandIcons.isNotEmpty ||
+      statsIcons.isNotEmpty ||
+      extraTexts.isNotEmpty;
+
+  /// 释放当前持有的全部原生 [ui.Paragraph] 字段与列表元素。
+  void _disposeParagraphs() {
+    if (!_hasAnyParagraph) return;
+    _notifyBeforeParagraphDispose(this);
+    band?.dispose();
+    band = null;
+    title?.dispose();
+    title = null;
+    excerpt?.dispose();
+    excerpt = null;
+    author?.dispose();
+    author = null;
+    time?.dispose();
+    time = null;
+    catTags?.dispose();
+    catTags = null;
+    stats?.dispose();
+    stats = null;
+    for (final (_, p) in titleIcons) {
+      p.dispose();
+    }
+    titleIcons.clear();
+    for (final (_, p) in bandIcons) {
+      p.dispose();
+    }
+    bandIcons.clear();
+    for (final (_, p) in statsIcons) {
+      p.dispose();
+    }
+    statsIcons.clear();
+    for (final (_, p) in extraTexts) {
+      p.dispose();
+    }
+    extraTexts.clear();
+  }
+
   /// 布局期宽度纠正:与当前排版宽差 >0.5px 才重排(重排 ≈1.5~2.5ms,
   /// 只发生在首次拿到真实宽/窗口改宽的那一帧)。
   void ensureWidth(double width) {
+    if (_disposed) return;
     final relayout = _doLayout;
     if (relayout == null) return;
     if ((width - layoutWidth).abs() <= 0.5) return;
@@ -132,6 +287,7 @@ class TopicCardLayout {
   /// (例如超过 1 小时的帖子仍显示 "3天前")则直接跳过,不做整卡重排。
   /// 返回 true 表示时间文案确实变化并已完成重排。
   bool refreshTime() {
+    if (_disposed) return false;
     final relayout = _doLayout;
     if (relayout == null || layoutWidth <= 0) return false;
     final resolveTime = _resolveTimeStr;
@@ -157,18 +313,29 @@ class TopicCardLayout {
   /// (需滑出销毁再滑回新建才生效)。让实例 identity == 内容 identity,
   /// 命中缓存=真没变(同实例,不重绘),stamp 变=新实例(重绘)。
   static void _put(String identity, TopicCardLayout layout) {
-    if (!_cache.containsKey(identity) && _cache.length >= cacheCap) {
+    final replaced = _cache.remove(identity);
+    if (replaced != null && !identical(replaced, layout)) {
+      replaced._evictFromCache();
+    }
+    if (_cache.length >= cacheCap) {
       // 简易 LRU:满了清一半(重排成本低,不值得维护链表)
       final keys = _cache.keys.take(_cache.length ~/ 2).toList();
       for (final k in keys) {
-        _cache.remove(k);
+        _cache.remove(k)?._evictFromCache();
       }
     }
     _cache[identity] = layout;
   }
 
   /// 环境级失效(主题/字号变化时可由页面调用;逐卡 stamp 也会兜住)
-  static void evictAll() => _cache.clear();
+  static void evictAll() {
+    if (_cache.isEmpty) return;
+    final evicted = _cache.values.toList();
+    _cache.clear();
+    for (final layout in evicted) {
+      layout._evictFromCache();
+    }
+  }
 
   /// 话题卡排版依赖的主题值指纹。
   ///
@@ -223,13 +390,16 @@ class TopicCardLayout {
       effStyle, // 值语义 ==:改样式设置即重排
     );
     final cached = _cache[identity];
-    if (cached != null && cached._stamp == stamp) return cached;
+    if (cached != null && cached._stamp == stamp && !cached._disposed) {
+      // 命中移至队尾(真 LRU),避免刚取用的热项滞留队头在同帧内被半清误淘汰
+      _cache.remove(identity);
+      _cache[identity] = cached;
+      return cached;
+    }
     final layout = TopicCardLayout._(identity, theme.iconTheme).._stamp = stamp;
     layout._resolveTimeStr = () =>
         TimeUtils.formatRelativeTime(topic.lastPostedAt);
-    _put(identity, layout);
 
-    final scheme = theme.colorScheme;
     final isUnread = topic.unseen || topic.unread > 0;
     final isFullyRead =
         !topic.unseen && topic.unread == 0 && topic.lastReadPostNumber != null;
@@ -238,24 +408,13 @@ class TopicCardLayout {
         : (topic.lastPosterUsername ?? '');
 
     final titleSegments = [(topic.title, false)];
-    final titleIconSpecs = <(IconData, Color)>[
-      if (topic.closed)
-        (
-          Symbols.lock_rounded,
-          isFullyRead
-              ? scheme.onSurfaceVariant.withValues(alpha: 0.75)
-              : scheme.onSurface,
-        ),
-      if (topic.hasAcceptedAnswer)
-        (
-          Symbols.check_box_rounded,
-          isFullyRead
-              ? theme.appColors.green.withValues(alpha: 0.5)
-              : theme.appColors.green,
-        )
-      else if (topic.canHaveAnswer)
-        (Symbols.check_box_outline_blank_rounded, scheme.outline),
-    ];
+    final titleIconSpecs = _titleIcons(
+      theme,
+      closed: topic.closed,
+      hasAcceptedAnswer: topic.hasAcceptedAnswer,
+      canHaveAnswer: topic.canHaveAnswer,
+      isFullyRead: isFullyRead,
+    );
 
     layout._doLayout = (w) => layout._layoutCore(
       width: w,
@@ -271,7 +430,7 @@ class TopicCardLayout {
       unseen: topic.unseen,
       authorName: authorName,
       authorBold: !isFullyRead,
-      timeStr: TimeUtils.formatRelativeTime(topic.lastPostedAt),
+      timeStr: layout._resolveTimeStr!(),
       timeHighlight: isUnread,
       excerptText: excerptText,
       category: category,
@@ -300,6 +459,7 @@ class TopicCardLayout {
       style: effStyle,
     );
     layout._doLayout!(width);
+    _put(identity, layout);
     return layout;
   }
 
@@ -313,29 +473,40 @@ class TopicCardLayout {
     required String Function(String name) emojiUrlOf,
     double statsAvailableWidth = 460,
   }) {
+    final style = TopicCardStyleScope.current;
     final initialTimeStr = TimeUtils.formatRelativeTime(post.createdAt);
     final stamp = (
       identityHashCode(post),
+      style,
       themeSignature(theme),
       statsAvailableWidth,
       identityHashCode(category),
       initialTimeStr,
     );
     final cached = _cache[identity];
-    if (cached != null && cached._stamp == stamp) return cached;
+    if (cached != null && cached._stamp == stamp && !cached._disposed) {
+      // 命中移至队尾(真 LRU),避免刚取用的热项滞留队头在同帧内被半清误淘汰
+      _cache.remove(identity);
+      _cache[identity] = cached;
+      return cached;
+    }
     final layout = TopicCardLayout._(identity, theme.iconTheme).._stamp = stamp;
     layout._resolveTimeStr = () => TimeUtils.formatRelativeTime(post.createdAt);
-    _put(identity, layout);
 
-    final scheme = theme.colorScheme;
     final topic = post.topic;
+    final titleIconSpecs = _titleIcons(
+      theme,
+      closed: topic?.closed == true,
+      hasAcceptedAnswer: topic?.hasAcceptedAnswer == true,
+      archived: topic?.archived == true,
+    );
 
     // 标题分段:有 headline 用高亮解析,否则原题
     final titleSegments = topic == null
         ? [('', false)]
         : (post.topicTitleHeadline != null &&
                   post.topicTitleHeadline!.isNotEmpty
-              ? _parseHighlight(post.topicTitleHeadline!)
+              ? parseSearchHighlights(post.topicTitleHeadline!)
               : [(topic.title, false)]);
 
     layout._doLayout = (w) => layout._layoutCore(
@@ -343,12 +514,7 @@ class TopicCardLayout {
       theme: theme,
       messageStyle: false,
       titleSegments: titleSegments,
-      titleIconSpecs: [
-        if (topic?.closed == true)
-          (Symbols.lock_rounded, scheme.onSurfaceVariant),
-        if (topic?.archived == true)
-          (Symbols.archive_rounded, scheme.onSurfaceVariant),
-      ],
+      titleIconSpecs: titleIconSpecs,
       parseEmoji: true,
       emojiUrlOf: emojiUrlOf,
       isUnread: false,
@@ -357,11 +523,11 @@ class TopicCardLayout {
       unseen: false,
       authorName: post.username,
       authorBold: true,
-      timeStr: TimeUtils.formatRelativeTime(post.createdAt),
+      timeStr: layout._resolveTimeStr!(),
       timeHighlight: false,
       excerptText: null,
       excerptSegments: post.blurb.isNotEmpty
-          ? _parseHighlight(post.blurb)
+          ? parseSearchHighlights(post.blurb)
           : null,
       category: category,
       tags: topic?.tags ?? const [],
@@ -375,20 +541,51 @@ class TopicCardLayout {
       bandName: null,
       bandReminder: null,
       bandExpired: false,
-      avatarUrlValue: post.getAvatarUrl().isNotEmpty
-          ? post.getAvatarUrl(size: 64)
-          : null,
+      avatarUrlValue: post.avatarTemplate.isEmpty
+          ? null
+          : post.getAvatarUrl(size: 128),
       titleRightChips: [
         if (post.isAiGenerated) (_ChipKind.aiIcon, ''),
         if (post.postNumber > 1) (_ChipKind.badge, '#${post.postNumber}'),
       ],
-      style: TopicCardStyle.defaults, // 搜索卡不受话题卡样式影响
+      style: style,
     );
     layout._doLayout!(width);
+    _put(identity, layout);
     return layout;
   }
 
   // ─────────────────────────────────────────────────────────────
+
+  static List<(IconData, Color)> _titleIcons(
+    ThemeData theme, {
+    required bool closed,
+    required bool hasAcceptedAnswer,
+    bool canHaveAnswer = false,
+    bool isFullyRead = false,
+    bool archived = false,
+  }) {
+    final scheme = theme.colorScheme;
+    return [
+      if (closed)
+        (
+          Symbols.lock_rounded,
+          isFullyRead
+              ? scheme.onSurfaceVariant.withValues(alpha: 0.75)
+              : scheme.onSurface,
+        ),
+      if (hasAcceptedAnswer)
+        (
+          Symbols.check_box_rounded,
+          isFullyRead
+              ? theme.appColors.green.withValues(alpha: 0.5)
+              : theme.appColors.green,
+        )
+      else if (canHaveAnswer)
+        (Symbols.check_box_outline_blank_rounded, scheme.outline),
+      if (archived) (Symbols.archive_rounded, scheme.onSurfaceVariant),
+    ];
+  }
 
   static ui.ParagraphStyle _pStyle({
     required double fontSize,
@@ -448,24 +645,6 @@ class TopicCardLayout {
     return b.build()..layout(ui.ParagraphConstraints(width: size + 2));
   }
 
-  /// `<span class="search-highlight">` 高亮解析 → (文本, 是否高亮) 段
-  static List<(String, bool)> _parseHighlight(String html) {
-    final regex = RegExp(r'<span class="search-highlight">(.*?)</span>');
-    final matches = regex.allMatches(html).toList();
-    String clean(String s) => s.replaceAll(RegExp(r'<[^>]*>'), '');
-    if (matches.isEmpty) return [(clean(html), false)];
-    final out = <(String, bool)>[];
-    var last = 0;
-    for (final m in matches) {
-      if (m.start > last)
-        out.add((clean(html.substring(last, m.start)), false));
-      out.add((m.group(1) ?? '', true));
-      last = m.end;
-    }
-    if (last < html.length) out.add((clean(html.substring(last)), false));
-    return out;
-  }
-
   // ── 核心排版(三形态共用)──────────────────────────────────────
 
   void _layoutCore({
@@ -521,13 +700,12 @@ class TopicCardLayout {
     final contentW = avatarCol ? innerWidth - colAvatarD - 10 : innerWidth;
 
     cardColor = theme.cardTheme.color ?? scheme.surface;
+    // 原地重排(ensureWidth / refreshTime)前集中释放上一轮全部原生段落,
+    // 防止旧 ui.Paragraph 滞留 Skia 堆。
+    _disposeParagraphs();
     extraFills.clear();
-    extraTexts.clear();
-    titleIcons.clear();
     titleEmojis.clear();
     excerptEmojis.clear();
-    bandIcons.clear();
-    statsIcons.clear();
 
     final metaColor = scheme.onSurfaceVariant.withValues(
       alpha: isFullyRead ? 0.6 : 0.8,
@@ -536,7 +714,8 @@ class TopicCardLayout {
     // ── 色带 ────────────────────────────────────────────────
     band = null;
     bandHeight = 0;
-    if (bandPinned || bandName != null || bandReminder != null) {
+    hasBand = bandPinned || bandName != null || bandReminder != null;
+    if (hasBand) {
       bandColor = bandExpired
           ? scheme.errorContainer.withValues(alpha: 0.5)
           : scheme.secondaryContainer.withValues(alpha: 0.6);
@@ -576,8 +755,12 @@ class TopicCardLayout {
       }
       band = b.build()..layout(ui.ParagraphConstraints(width: innerWidth));
       final iconBoxes = band!.getBoxesForPlaceholders();
-      for (var i = 0; i < iconBoxes.length && i < pendingIcons.length; i++) {
-        bandIcons.add((iconBoxes[i].toRect(), pendingIcons[i]));
+      for (var i = 0; i < pendingIcons.length; i++) {
+        if (i < iconBoxes.length) {
+          bandIcons.add((iconBoxes[i].toRect(), pendingIcons[i]));
+        } else {
+          pendingIcons[i].dispose();
+        }
       }
       bandHeight = band!.height + 10; // vertical 5×2
       bandTextOffset = Offset(hPad, 5);
@@ -728,6 +911,9 @@ class TopicCardLayout {
           titleEmojis.add((rect, emojiUrlOf(emojiNames[emojiIdx])));
         }
       }
+    }
+    for (var i = phBoxes.length; i < pendingTitleIcons.length; i++) {
+      pendingTitleIcons[i].dispose();
     }
 
     // ── 摘要 / blurb ─────────────────────────────────────────
@@ -913,6 +1099,10 @@ class TopicCardLayout {
         avatarD,
       );
       cardHeight = bandHeight + vPad + rowH + vPad + 8;
+      // 私信卡分支不绘制 titleRightChips,若有预构建段落须及时释放
+      for (final (_, p) in chipItems) {
+        p?.dispose();
+      }
     } else {
       // 普通卡:标题(+右侧未读/chips)→ 摘要 → 元信息行
       titleOffset = Offset(contentX, y);
@@ -1203,8 +1393,12 @@ class TopicCardLayout {
     }
     stats = b.build()..layout(const ui.ParagraphConstraints(width: 400));
     final iconBoxes = stats!.getBoxesForPlaceholders();
-    for (var i = 0; i < iconBoxes.length && i < pendingIcons.length; i++) {
-      statsIcons.add((iconBoxes[i].toRect(), pendingIcons[i]));
+    for (var i = 0; i < pendingIcons.length; i++) {
+      if (i < iconBoxes.length) {
+        statsIcons.add((iconBoxes[i].toRect(), pendingIcons[i]));
+      } else {
+        pendingIcons[i].dispose();
+      }
     }
   }
 

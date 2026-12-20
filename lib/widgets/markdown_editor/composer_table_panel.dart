@@ -73,38 +73,66 @@ class _ComposerTablePanelState extends State<ComposerTablePanel> {
             EditorTableAction.columnAfter => t.table_column_after,
             EditorTableAction.deleteRow => t.table_delete_row,
             EditorTableAction.deleteColumn => t.table_delete_column,
+            EditorTableAction.alignLeft => t.table_align_left,
+            EditorTableAction.alignCenter => t.table_align_center,
+            EditorTableAction.alignRight => t.table_align_right,
           };
-          Widget button(EditorTableAction action) => TextButton.icon(
-            key: ValueKey('table-action-${action.name}'),
-            style: TextButton.styleFrom(
-              minimumSize: const Size(48, 48),
-              foregroundColor:
-                  action == EditorTableAction.deleteRow ||
-                      action == EditorTableAction.deleteColumn
-                  ? Theme.of(context).colorScheme.error
-                  : null,
-            ),
-            icon: Icon(switch (action) {
-              EditorTableAction.rowBefore => Icons.arrow_upward,
-              EditorTableAction.rowAfter => Icons.arrow_downward,
-              EditorTableAction.columnBefore => Icons.arrow_back,
-              EditorTableAction.columnAfter => Icons.arrow_forward,
-              _ => Icons.delete_outline,
-            }),
-            label: Text(label(action)),
-            onPressed: !valid || _busy || !table.enabled(action)
-                ? null
-                : () {
-                    if (table.needsConfirmation(action)) {
-                      setState(() {
-                        _confirmation = action;
-                        _confirmedContext = table;
-                      });
-                    } else {
-                      _execute(table, action);
-                    }
-                  },
-          );
+          bool isSelectedAlignment(EditorTableAction action) => switch (action) {
+            EditorTableAction.alignLeft =>
+              table?.columnAlignment == TextAlign.left,
+            EditorTableAction.alignCenter =>
+              table?.columnAlignment == TextAlign.center,
+            EditorTableAction.alignRight =>
+              table?.columnAlignment == TextAlign.right,
+            _ => false,
+          };
+          Widget button(EditorTableAction action) {
+            final scheme = Theme.of(context).colorScheme;
+            final destructive =
+                action == EditorTableAction.deleteRow ||
+                action == EditorTableAction.deleteColumn;
+            final selectedAlign = isSelectedAlignment(action);
+            return TextButton.icon(
+              key: ValueKey('table-action-${action.name}'),
+              style: TextButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                foregroundColor: destructive
+                    ? scheme.error
+                    : selectedAlign
+                    ? scheme.primary
+                    : null,
+                backgroundColor: selectedAlign
+                    ? scheme.primaryContainer.withValues(alpha: 0.35)
+                    : null,
+              ),
+              icon: Icon(switch (action) {
+                EditorTableAction.rowBefore => Icons.arrow_upward,
+                EditorTableAction.rowAfter => Icons.arrow_downward,
+                EditorTableAction.columnBefore => Icons.arrow_back,
+                EditorTableAction.columnAfter => Icons.arrow_forward,
+                EditorTableAction.alignLeft => Icons.format_align_left_rounded,
+                EditorTableAction.alignCenter =>
+                  Icons.format_align_center_rounded,
+                EditorTableAction.alignRight =>
+                  Icons.format_align_right_rounded,
+                EditorTableAction.deleteRow ||
+                EditorTableAction.deleteColumn => Icons.delete_outline,
+              }),
+              label: Text(label(action)),
+              onPressed: !valid || _busy || !table.enabled(action)
+                  ? null
+                  : () {
+                      if (table.needsConfirmation(action)) {
+                        setState(() {
+                          _confirmation = action;
+                          _confirmedContext = table;
+                        });
+                      } else {
+                        _execute(table, action);
+                      }
+                    },
+            );
+          }
           return TextFieldTapRegion(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -175,6 +203,10 @@ class _ComposerTablePanelState extends State<ComposerTablePanel> {
                               button(EditorTableAction.columnBefore),
                               button(EditorTableAction.columnAfter),
                               const Divider(),
+                              button(EditorTableAction.alignLeft),
+                              button(EditorTableAction.alignCenter),
+                              button(EditorTableAction.alignRight),
+                              const Divider(),
                               button(EditorTableAction.deleteColumn),
                               if (table.columns <= 1) Text(t.table_keep_column),
                             ],
@@ -204,25 +236,25 @@ class ComposerTableControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final activeCell = cell;
+    if (activeCell == null) return const SizedBox.shrink();
     final t = context.l10n.editor;
     Widget control(bool row) => Builder(
       builder: (context) => TextButton.icon(
         key: ValueKey(row ? 'table-row-operations' : 'table-column-operations'),
         style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
-        onPressed: cell == null
-            ? null
-            : () {
-                final box = context.findRenderObject() as RenderBox;
-                onOpen(row, box.localToGlobal(Offset.zero) & box.size);
-              },
+        onPressed: () {
+          final box = context.findRenderObject() as RenderBox;
+          onOpen(row, box.localToGlobal(Offset.zero) & box.size);
+        },
         icon: Icon(
           row ? Icons.table_rows_outlined : Icons.view_column_outlined,
           size: 20,
         ),
         label: Text(
           row
-              ? t.table_row_target(number: (cell?.$1 ?? 0) + 1)
-              : t.table_column_target(number: (cell?.$2 ?? 0) + 1),
+              ? t.table_row_target(number: activeCell.$1 + 1)
+              : t.table_column_target(number: activeCell.$2 + 1),
         ),
       ),
     );

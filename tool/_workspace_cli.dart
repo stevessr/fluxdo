@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'flutter_sdk_patch.dart';
+import 'package_patch.dart';
 
 String get workspaceRootPath => _workspaceRootPath;
 
@@ -125,16 +126,16 @@ Future<bool> syncIdeFlutterSdkLink({
     throw StateError('未解析到 Flutter SDK，请先执行 mise install 或设置 FLUXDO_FLUTTER_HOME。');
   }
 
-  final patchChanged = await ensureFlutterSdkPatch(
+  final patchChanged = await ensureFlutterSdkPatches(
     Directory(sdkHome),
-    File('$workspaceRootPath/$flutterSdkPatchPath'),
+    flutterSdkPatchPaths.map((p) => File('$workspaceRootPath/$p')),
     checkOnly: checkOnly,
   );
   if (patchChanged) {
     if (checkOnly) {
-      stderr.writeln('[STALE] Flutter SDK 缺少当前分页补丁，请执行 mise r sdk:link');
+      stderr.writeln('[STALE] Flutter SDK 缺少当前补丁，请执行 mise r sdk:link');
     } else if (!quiet) {
-      stdout.writeln('==> 已应用 Flutter 分页补丁：$sdkHome');
+      stdout.writeln('==> 已应用 Flutter SDK 补丁：$sdkHome');
     }
   }
   final linkFullPath =
@@ -229,12 +230,35 @@ Future<void> _removeLinkOrDirectory(
   }
 }
 
+/// 确保 `tool/package_patches/*.patch` 对应的本地补丁包已就绪。
+Future<List<PackagePatchResult>> ensureWorkspacePackagePatches({
+  bool quiet = false,
+  bool checkOnly = false,
+  bool force = false,
+}) {
+  return ensurePackagePatches(
+    workspaceRoot: Directory(workspaceRootPath),
+    flutterBin: flutterExecutable,
+    checkOnly: checkOnly,
+    force: force,
+    quiet: quiet,
+  );
+}
+
 Future<void> ensurePubGet() async {
+  // pubspec.yaml 中的 dependency_overrides 可能指向 .tooling/patched_packages/<pkg>，
+  // 必须在 pub get 前自动准备就绪，避免首次克隆或更新补丁后报路径不存在。
+  final patchResults = await ensureWorkspacePackagePatches();
+  final patchUpdated = patchResults.any(
+    (result) => result.status == PackagePatchStatus.applied,
+  );
+
   final packageConfig = File('.dart_tool/package_config.json');
   final stampFile = File(toolingStampPath);
   final currentStamp = _buildPubspecStamp();
 
   final needsPubGet =
+      patchUpdated ||
       !packageConfig.existsSync() ||
       !stampFile.existsSync() ||
       stampFile.readAsStringSync() != currentStamp;
@@ -532,13 +556,13 @@ String _normalizePath(String path) {
 }
 
 String _buildPubspecStamp() {
-  final trackedFiles =
-      <File>[
-          File('pubspec.yaml'),
-          File('pubspec.lock'),
-          ..._packagePubspecFiles(),
-        ].where((file) => file.existsSync()).toList()
-        ..sort((a, b) => a.path.compareTo(b.path));
+  final trackedFiles = <File>[
+    File('pubspec.yaml'),
+    File('pubspec.lock'),
+    ..._packagePubspecFiles(),
+    ..._packagePatchFiles(),
+  ].where((file) => file.existsSync()).toList()
+    ..sort((a, b) => a.path.compareTo(b.path));
 
   return trackedFiles
       .map((file) {
@@ -546,6 +570,19 @@ String _buildPubspecStamp() {
         return '${file.path}|${stat.modified.millisecondsSinceEpoch}|${stat.size}';
       })
       .join('\n');
+}
+
+Iterable<File> _packagePatchFiles() sync* {
+  final patchesDir = Directory(packagePatchesDirPath);
+  if (!patchesDir.existsSync()) {
+    return;
+  }
+
+  for (final entity in patchesDir.listSync(followLinks: false)) {
+    if (entity is File && entity.path.toLowerCase().endsWith('.patch')) {
+      yield entity;
+    }
+  }
 }
 
 Iterable<File> _packagePubspecFiles() sync* {

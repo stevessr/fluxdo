@@ -85,6 +85,8 @@ class PassthroughImageCompressionStrategy extends ImageCompressionStrategy {
 }
 
 class StaticImageCompressionStrategy extends ImageCompressionStrategy {
+  static int _nextOutputSeq = 0;
+
   const StaticImageCompressionStrategy({
     required this.displayName,
     required this.format,
@@ -115,14 +117,15 @@ class StaticImageCompressionStrategy extends ImageCompressionStrategy {
     }
 
     final tempDir = await getTemporaryDirectory();
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    final seq = ++_nextOutputSeq;
+    final stamp = '${DateTime.now().microsecondsSinceEpoch}_$seq';
 
     // PNG/WebP 都可能携带 alpha。先检查真实透明像素；一旦存在透明像素，
     // 使用 Dart image 解码/缩放并无损编码为 PNG，避免原生压缩后端或 JPEG
     // 路径把 alpha 扁平化。PNG 扩展名同时保证上传 MIME 与实际内容一致。
     final transparentPng = await _compressTransparentToPng(sourcePath);
     if (transparentPng != null) {
-      final targetPath = p.join(tempDir.path, 'compressed_$timestamp.png');
+      final targetPath = p.join(tempDir.path, 'compressed_$stamp.png');
       await File(targetPath).writeAsBytes(transparentPng);
       return targetPath;
     }
@@ -135,7 +138,7 @@ class StaticImageCompressionStrategy extends ImageCompressionStrategy {
         : extension;
     final targetPath = p.join(
       tempDir.path,
-      'compressed_$timestamp.$outputExtension',
+      'compressed_$stamp.$outputExtension',
     );
 
     if (_useNativeCompress) {
@@ -170,16 +173,24 @@ class StaticImageCompressionStrategy extends ImageCompressionStrategy {
       ImageOutputFormat.webp => CompressFormat.webp,
     };
 
-    final result = await FlutterImageCompress.compressAndGetFile(
-      sourcePath,
-      targetPath,
-      quality: quality,
-      minWidth: 1920,
-      minHeight: 1920,
-      format: nativeFormat,
-    );
-
-    return result?.path ?? sourcePath;
+    try {
+      final result = await FlutterImageCompress.compressAndGetFile(
+        sourcePath,
+        targetPath,
+        quality: quality,
+        minWidth: 1920,
+        minHeight: 1920,
+        format: nativeFormat,
+      );
+      if (result == null) {
+        await _deleteQuietly(targetPath);
+        return sourcePath;
+      }
+      return result.path;
+    } catch (_) {
+      await _deleteQuietly(targetPath);
+      rethrow;
+    }
   }
 
   /// Windows/Linux：使用 image 包在 Isolate 中压缩
@@ -206,8 +217,22 @@ class StaticImageCompressionStrategy extends ImageCompressionStrategy {
 
     if (encoded == null) return sourcePath;
 
-    await File(targetPath).writeAsBytes(encoded);
-    return targetPath;
+    try {
+      await File(targetPath).writeAsBytes(encoded);
+      return targetPath;
+    } catch (_) {
+      await _deleteQuietly(targetPath);
+      rethrow;
+    }
+  }
+
+  static Future<void> _deleteQuietly(String path) async {
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
   }
 }
 

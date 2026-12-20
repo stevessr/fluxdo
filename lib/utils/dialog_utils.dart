@@ -267,7 +267,8 @@ Widget _buildMaterialDialogTransitions(
   Widget child,
 ) {
   // M3E:入场淡入 + 从 0.92 弹性放大(defaultSpatial 解析解,带轻微
-  // 过冲的"落座感");退场纯淡出。关闭 M3E 时维持经典纯淡入。
+  // 过冲的"落座感");常规退场及预测返回 commit 退场纯淡出(预演微缩由外层容器负责)。
+  // 关闭 M3E 时维持经典纯淡入。
   if (M3eFlags.of(context).enabled) {
     final scale = animation.status == AnimationStatus.reverse
         ? const AlwaysStoppedAnimation(1.0)
@@ -395,6 +396,7 @@ class _MorphSheetRoute<T> extends InteractionPageRouteBuilder<T> {
          barrierDismissible: true,
          transitionDuration: const Duration(milliseconds: 380),
          reverseTransitionDuration: const Duration(milliseconds: 280),
+         predictiveBackStyle: PredictiveBackModalStyle.bottomSheet,
        );
 
   final BoxConstraints constraints;
@@ -888,6 +890,9 @@ class _BlurRawDialogRoute<T> extends PopupRoute<T>
   bool get barrierDismissible => _barrierDismissible;
 
   @override
+  bool get popGestureEnabled => _barrierDismissible && super.popGestureEnabled;
+
+  @override
   String? get barrierLabel => _barrierLabel;
 
   @override
@@ -924,27 +929,21 @@ class _BlurRawDialogRoute<T> extends PopupRoute<T>
   ) {
     // 先包内容层交互(必须紧贴未加过渡的 child)，再挂过渡与预测返回。
     final content = RouteContentInteraction(route: this, child: child);
-    final Widget transition;
-    if (_transitionBuilder != null) {
-      transition = _transitionBuilder(
-        context,
-        animation,
-        secondaryAnimation,
-        content,
-      );
-    } else {
-      transition = FadeTransition(
-        opacity: CurvedAnimation(parent: animation, curve: Curves.linear),
-        child: content,
-      );
-    }
-
-    // Dialog/GeneralDialog 也是 PopupRoute → ModalRoute → TransitionRoute，
-    // 与 bottom sheet 一样具备 PredictiveBackRoute 能力。统一挂探测器后，
-    // Android 返回手势直接驱动现有 dialog animation；其它平台原样返回。
-    return RouteInputGate(
+    return wrapPredictiveBackForModalRoute(
       route: this,
-      child: wrapPredictiveBackForModalRoute(route: this, child: transition),
+      style: PredictiveBackModalStyle.dialog,
+      child: RouteInputGate(
+        route: this,
+        child: _transitionBuilder != null
+            ? _transitionBuilder(context, animation, secondaryAnimation, content)
+            : FadeTransition(
+                opacity: CurvedAnimation(
+                  parent: animation,
+                  curve: Curves.linear,
+                ),
+                child: content,
+              ),
+      ),
     );
   }
 

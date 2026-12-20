@@ -294,5 +294,7 @@
   "imageMask_catAccount": "账号/隐私",
   "imageMask_catQrCode": "二维码",
   "imageMask_catManual": "手动区域",
-  "imageMask_multiTapHint": "点击缩略图可对单张图片进行隐私打码或编辑"
+  "imageMask_multiTapHint": "点击缩略图可对单张图片进行隐私打码或编辑",
+  "image_pauseAnimation": "暂停动画",
+  "image_playAnimation": "播放动画"
 }

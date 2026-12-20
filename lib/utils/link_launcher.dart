@@ -33,6 +33,7 @@ import '../widgets/common/external_link_confirm_dialog.dart';
 import '../widgets/common/loading_dialog.dart';
 import '../widgets/content/discourse_html_content/image_utils.dart';
 import '../widgets/layout/home_workspace_scope.dart';
+import '../widgets/post/quote_navigation_scope.dart';
 import 'discourse_url_parser.dart';
 import 'category_navigation.dart';
 import 'dialog_utils.dart';
@@ -190,7 +191,7 @@ Future<void> launchExternalLink(
 /// - 聊天链接 /chat/c/... → 原生聊天频道页
 /// - 看板链接 → 原生看板详情页
 /// - 站内应用目录 / 应用直链 → 原生应用页
-/// - 话题链接 /t/topic/123 → 调用 onInternalLinkTap 或用 WebView 打开
+/// - 话题链接 /t/topic/123 → 当前话题的楼层就地定位，其余交给 onInternalLinkTap 或 WebView
 /// - 徽章链接 /badges/:id/:slug → 原生徽章详情
 /// - /upcoming-events、/cakeday/... → 原生近期活动 / 生日 / 周年纪念日
 /// - 图片直链（站点域名/CDN/S3 CDN）→ 内置查看器直接打开，对齐网页端
@@ -387,6 +388,13 @@ Future<void> launchContentLink(
   // 3. 解析话题链接
   final topicInfo = DiscourseUrlParser.parseTopic(url);
   if (topicInfo != null && internal) {
+    if (QuoteNavigationScope.maybeJumpToPost(
+      context,
+      topicInfo.topicId,
+      topicInfo.postNumber,
+    )) {
+      return;
+    }
     if (onInternalLinkTap != null) {
       onInternalLinkTap(
         topicInfo.topicId,

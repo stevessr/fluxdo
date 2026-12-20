@@ -91,6 +91,10 @@ class SearchFilter {
   /// 搜索范围类型（用于用户内容页面）
   final SearchInType? inType;
 
+  /// 主搜索可移除的条件，与书签等独立页面的固定范围分开。
+  final bool titleOnly;
+  final bool bookmarksOnly;
+
   const SearchFilter({
     this.categoryId,
     this.categorySlug,
@@ -101,6 +105,8 @@ class SearchFilter {
     this.beforeDate,
     this.afterDate,
     this.inType,
+    this.titleOnly = false,
+    this.bookmarksOnly = false,
   });
 
   /// 检查是否为空（没有任何过滤条件）
@@ -109,7 +115,9 @@ class SearchFilter {
       tags.isEmpty &&
       status == null &&
       beforeDate == null &&
-      afterDate == null;
+      afterDate == null &&
+      !titleOnly &&
+      !bookmarksOnly;
 
   /// 检查是否有过滤条件
   bool get isNotEmpty => !isEmpty;
@@ -121,6 +129,8 @@ class SearchFilter {
     count += tags.length;
     if (status != null) count++;
     if (beforeDate != null || afterDate != null) count++;
+    if (titleOnly) count++;
+    if (bookmarksOnly) count++;
     return count;
   }
 
@@ -135,6 +145,8 @@ class SearchFilter {
     DateTime? beforeDate,
     DateTime? afterDate,
     SearchInType? inType,
+    bool? titleOnly,
+    bool? bookmarksOnly,
     bool clearCategory = false,
     bool clearStatus = false,
     bool clearDateRange = false,
@@ -151,6 +163,8 @@ class SearchFilter {
       beforeDate: clearDateRange ? null : (beforeDate ?? this.beforeDate),
       afterDate: clearDateRange ? null : (afterDate ?? this.afterDate),
       inType: inType ?? this.inType,
+      titleOnly: titleOnly ?? this.titleOnly,
+      bookmarksOnly: bookmarksOnly ?? this.bookmarksOnly,
     );
   }
 
@@ -168,6 +182,10 @@ class SearchFilter {
     if (inType != null) {
       parts.add('in:${inType!.value}');
     }
+    if (bookmarksOnly && inType != SearchInType.bookmarks) {
+      parts.add('in:${SearchInType.bookmarks.value}');
+    }
+    if (titleOnly) parts.add('in:title');
 
     // 分类
     if (categorySlug != null) {
@@ -213,6 +231,8 @@ class SearchFilter {
           beforeDate == other.beforeDate &&
           afterDate == other.afterDate &&
           inType == other.inType &&
+          titleOnly == other.titleOnly &&
+          bookmarksOnly == other.bookmarksOnly &&
           _listEquals(tags, other.tags);
 
   @override
@@ -222,6 +242,8 @@ class SearchFilter {
     beforeDate,
     afterDate,
     inType,
+    titleOnly,
+    bookmarksOnly,
     Object.hashAll(tags),
   );
 
@@ -236,6 +258,7 @@ class SearchFilter {
   @override
   String toString() {
     return 'SearchFilter(categoryId: $categoryId, tags: $tags, status: $status, '
-        'beforeDate: $beforeDate, afterDate: $afterDate, inType: $inType)';
+        'beforeDate: $beforeDate, afterDate: $afterDate, inType: $inType, '
+        'titleOnly: $titleOnly, bookmarksOnly: $bookmarksOnly)';
   }
 }

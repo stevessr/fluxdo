@@ -12,26 +12,77 @@ class TimeUtils {
 
   static String _localTimezone = 'UTC';
   static bool _tzInitialized = false;
+  static bool _localTzLoaded = false;
+  static Future<void>? _initFuture;
 
   /// 设备本地 IANA 时区名（如 "Asia/Shanghai"）
   ///
   /// `initialize()` 执行前返回 "UTC"。
   static String get localTimezone => _localTimezone;
 
-  /// 初始化时区数据库和本地时区
+  /// 是否已完成时区数据库按需加载（供测试验证冷启动前未同步解包 TZDB）。
+  @visibleForTesting
+  static bool get isTimezoneInitializedForTesting =>
+      _tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty;
+
+  /// 按需懒加载完整时区数据库（latest_all），首帧前 0ms 阻塞且完整保留任意历史年份 DST 精度。
   ///
-  /// 在 main() 中尽早调用。失败时回退到 UTC，不抛异常。
-  static Future<void> initialize() async {
-    if (_tzInitialized) return;
+  /// 幂等且可重复调用；所有依赖 `tz.*` 的转换方法在调用前均会自动触发本方法。
+  static void ensureTimezoneInitialized() {
+    if (_tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty) return;
     tzdata.initializeTimeZones();
     _tzInitialized = true;
+  }
+
+  /// 仅供测试重置时区数据库初始化标记。
+  @visibleForTesting
+  static void resetTimezoneForTesting() {
+    tz.timeZoneDatabase.clear();
+    _tzInitialized = false;
+    _localTzLoaded = false;
+    _localTimezone = 'UTC';
+    _initFuture = null;
+  }
+
+  /// 校验字符串是否为有效的 IANA 时区名（如 "Asia/Shanghai"、"UTC"）。
+  ///
+  /// 未提前调用 [initialize] 时自动懒加载时区库，避免单测或冷启动早期误判。
+  static bool isValidTimezone(String timezone) {
+    final trimmed = timezone.trim();
+    if (trimmed.isEmpty || RegExp(r'[\s"\r\n\[\]]').hasMatch(trimmed)) {
+      return false;
+    }
+    ensureTimezoneInitialized();
+    try {
+      tz.getLocation(trimmed);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 初始化时区数据库和设备本地时区（single-flight，失败回退 UTC，不抛异常）。
+  ///
+  /// 冷启动阶段应在首帧渲染后异步调用，绝不阻塞 `runApp()` 前首帧绘制。
+  static Future<void> initialize() {
+    if (_localTzLoaded && _tzInitialized && tz.timeZoneDatabase.locations.isNotEmpty) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _initializeInternal();
+  }
+
+  static Future<void> _initializeInternal() async {
+    ensureTimezoneInitialized();
     try {
       final info = await FlutterTimezone.getLocalTimezone();
       final name = info.identifier;
       tz.setLocalLocation(tz.getLocation(name));
       _localTimezone = name;
+      _localTzLoaded = true;
     } catch (e) {
       debugPrint('[TimeUtils] 获取本地时区失败，回退 UTC: $e');
+    } finally {
+      _initFuture = null;
     }
   }
 
@@ -103,6 +154,7 @@ class TimeUtils {
         if (tp.length > 2) second = int.tryParse(tp[2]) ?? 0;
       }
 
+      ensureTimezoneInitialized();
       tz.Location location;
       try {
         location = tz.getLocation(
@@ -124,6 +176,7 @@ class TimeUtils {
   /// 用于多时区预览（如 tooltip 里显示东京、纽约对应时间）。
   static DateTime? convertToZone(DateTime? time, String ianaZone) {
     if (time == null) return null;
+    ensureTimezoneInitialized();
     try {
       final loc = tz.getLocation(ianaZone);
       final tzDt = tz.TZDateTime.from(time, loc);
@@ -153,6 +206,7 @@ class TimeUtils {
     if (a.isEmpty || b.isEmpty) return false;
     if (a == b) return true;
     if (a.contains(b) || b.contains(a)) return true;
+    ensureTimezoneInitialized();
     try {
       final locA = tz.getLocation(a);
       final locB = tz.getLocation(b);
@@ -253,6 +307,12 @@ class TimeUtils {
     final formatter = DateFormat('MM-dd HH:mm');
     return formatter.format(time);
   }
+
+  /// 用于日期标签的日历日期，不转换时区。
+  static String formatIsoDate(DateTime time) =>
+      '${time.year.toString().padLeft(4, '0')}-'
+      '${time.month.toString().padLeft(2, '0')}-'
+      '${time.day.toString().padLeft(2, '0')}';
 
   /// 时:分(聊天气泡内联时间;日期已由分隔线承载)
   static String formatClockTime(DateTime? time) {

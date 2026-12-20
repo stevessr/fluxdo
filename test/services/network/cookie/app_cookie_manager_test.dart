@@ -145,135 +145,97 @@ void main() {
     });
   });
 
-  group('Session Set-Cookie divergence guard', () {
-    test('401/403/2xx error signals cannot erase a live _t', () {
-      for (final sentToken in ['session-A', 'session-B', null]) {
-        expect(
-          AppCookieManager.shouldIgnoreSessionSetCookie(
-            isDeletion: true,
-            isExplicitLogout: false,
-            sentTToken: sentToken,
-            currentTToken: 'session-B',
-          ),
-          isTrue,
-        );
-      }
-    });
-
-    test('out-of-order responses cannot roll back a rotated _t', () {
-      expect(
-        AppCookieManager.shouldIgnoreSessionSetCookie(
-          isDeletion: false,
-          isExplicitLogout: false,
-          sentTToken: 'session-A',
-          currentTToken: 'session-B',
-        ),
-        isTrue,
-      );
-      expect(
-        AppCookieManager.shouldIgnoreSessionSetCookie(
-          isDeletion: false,
-          isExplicitLogout: false,
-          sentTToken: 'session-B',
-          currentTToken: 'session-B',
-        ),
-        isFalse,
-      );
-    });
-
-    test('first login may establish _t when no session exists yet', () {
-      expect(
-        AppCookieManager.shouldIgnoreSessionSetCookie(
-          isDeletion: false,
-          isExplicitLogout: false,
-          sentTToken: null,
-          currentTToken: null,
-        ),
-        isFalse,
-      );
-    });
-
-    test(
-      'successful OTP POST replaces a prior account despite missing sent _t',
-      () {
-        final request = RequestOptions(
-          baseUrl: 'https://linux.do',
-          path: '/session/otp/abcdef0123',
-          method: 'POST',
-        );
-        expect(AppCookieManager.isSuccessfulOtpExchange(request, 302), isTrue);
-        expect(
-          AppCookieManager.shouldIgnoreSessionSetCookie(
-            isDeletion: false,
-            isExplicitLogout: false,
-            sentTToken: null,
-            currentTToken: 'previous-account',
-            isExplicitLogin: true,
-          ),
-          isFalse,
-        );
-      },
+  // 服务端删 `_t` 的指令（Discourse refresh_session 在 200 里静默删）以前
+  // 直接执行，App 无征兆地变成游客；现在拦下交 probe 判定。
+  group('AppCookieManager.classifySessionCookieDeletion', () {
+    SessionCookieDeletionPolicy classify({
+      String name = '_t',
+      int statusCode = 200,
+      bool loggedOutHeader = false,
+      bool notLoggedIn = false,
+      bool sentToken = true,
+      bool loginOrLogout = false,
+    }) => AppCookieManager.classifySessionCookieDeletion(
+      name: name,
+      statusCode: statusCode,
+      hasLoggedOutHeader: loggedOutHeader,
+      hasNotLoggedInError: notLoggedIn,
+      requestSentToken: sentToken,
+      isLoginOrLogout: loginOrLogout,
     );
 
-    test(
-      'OTP exemption never accepts deletion or unrelated/stale responses',
-      () {
-        final request = RequestOptions(
-          baseUrl: 'https://linux.do',
-          path: '/session/otp/abcdef0123',
-          method: 'POST',
-        );
-        expect(AppCookieManager.isSuccessfulOtpExchange(request, 403), isFalse);
-        expect(
-          AppCookieManager.isSuccessfulOtpExchange(
-            request.copyWith(method: 'GET'),
-            302,
-          ),
-          isFalse,
-        );
-        expect(
-          AppCookieManager.isSuccessfulOtpExchange(
-            RequestOptions(
-              baseUrl: 'https://evil.example',
-              path: '/session/otp/abcdef0123',
-              method: 'POST',
-            ),
-            302,
-          ),
-          isFalse,
-        );
-        expect(
-          AppCookieManager.shouldIgnoreSessionSetCookie(
-            isDeletion: true,
-            isExplicitLogout: false,
-            sentTToken: null,
-            currentTToken: 'live-account',
-            isExplicitLogin: true,
-          ),
-          isTrue,
-        );
-        expect(
-          AppCookieManager.shouldIgnoreSessionSetCookie(
-            isDeletion: false,
-            isExplicitLogout: false,
-            sentTToken: 'stale-account',
-            currentTToken: 'live-account',
-          ),
-          isTrue,
-        );
-      },
-    );
-
-    test('explicit user logout still accepts Set-Cookie deletion', () {
+    test('4xx 或 not_logged_in 的删除指令照常执行', () {
+      expect(classify(statusCode: 403), SessionCookieDeletionPolicy.apply);
       expect(
-        AppCookieManager.shouldIgnoreSessionSetCookie(
-          isDeletion: true,
-          isExplicitLogout: true,
-          sentTToken: 'session-B',
-          currentTToken: 'session-B',
-        ),
-        isFalse,
+        classify(statusCode: 403, loggedOutHeader: true),
+        SessionCookieDeletionPolicy.apply,
       );
+      expect(
+        classify(statusCode: 200, notLoggedIn: true),
+        SessionCookieDeletionPolicy.apply,
+      );
+      expect(
+        classify(name: '_forum_session', statusCode: 404),
+        SessionCookieDeletionPolicy.apply,
+      );
+    });
+
+    test('2xx + discourse-logged-out 矛盾信号对两种会话 cookie 都拦下（原有行为）', () {
+      expect(
+        classify(loggedOutHeader: true),
+        SessionCookieDeletionPolicy.blockMixedSignal,
+      );
+      expect(
+        classify(name: '_forum_session', loggedOutHeader: true),
+        SessionCookieDeletionPolicy.blockMixedSignal,
+      );
+    });
+
+    test('请求带着 _t、2xx 无登出头却删 _t：交 probe 判定；_forum_session 照常删', () {
+      expect(classify(), SessionCookieDeletionPolicy.deferToProbe);
+      expect(
+        classify(statusCode: 302),
+        SessionCookieDeletionPolicy.deferToProbe,
+      );
+      expect(
+        classify(name: '_forum_session'),
+        SessionCookieDeletionPolicy.apply,
+      );
+    });
+
+    test('登录 / 登出请求、请求本来没带 _t 时照常删', () {
+      expect(classify(loginOrLogout: true), SessionCookieDeletionPolicy.apply);
+      expect(classify(sentToken: false), SessionCookieDeletionPolicy.apply);
+    });
+
+    test('同一响应先删除再设置凭证时不触发额外检查', () {
+      final response = Response<void>(
+        requestOptions: RequestOptions(
+          path: 'https://linux.do/latest.json',
+          headers: {HttpHeaders.cookieHeader: '_t=old'},
+        ),
+        statusCode: 200,
+        headers: Headers.fromMap({
+          HttpHeaders.setCookieHeader: [
+            '_t=; Path=/; Max-Age=0',
+            '_t=new; Path=/; Max-Age=3600',
+          ],
+        }),
+      );
+      expect(AppCookieManager.deferTokenDeletionForProbe(response), isFalse);
+    });
+
+    test('POST / DELETE 的登录和登出路径支持 JSON 后缀', () {
+      bool isAuth(String method, String path) =>
+          AppCookieManager.isLoginOrLogoutRequest(
+            RequestOptions(method: method, path: 'https://linux.do$path'),
+          );
+      expect(isAuth('POST', '/session'), isTrue);
+      expect(isAuth('POST', '/session.json'), isTrue);
+      expect(isAuth('DELETE', '/session/alice'), isTrue);
+      expect(isAuth('GET', '/session/current.json'), isFalse);
+      expect(isAuth('POST', '/posts.json'), isFalse);
+      expect(isAuth('POST', '/sessions'), isFalse);
     });
   });
 

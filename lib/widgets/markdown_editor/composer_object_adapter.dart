@@ -2,6 +2,7 @@ import 'package:fluxdo_render/editor.dart';
 import 'package:fluxdo_render/fluxdo_render.dart';
 
 import '../../l10n/s.dart';
+import 'composer_elements.dart';
 
 enum ComposerObjectCommand {
   viewImage,
@@ -15,11 +16,14 @@ enum ComposerObjectCommand {
   gridLayout,
   splitGrid,
   openLink,
+  copyLink,
   removePreview,
   editSource,
   editText,
   editContainer,
   unwrapContainer,
+  moveBlockUp,
+  moveBlockDown,
 }
 
 /// 类型只声明能力；选中、菜单生命周期和通用命令不在各类型里重复实现。
@@ -62,7 +66,11 @@ class ComposerObjectAdapter {
           primary: object.frame is DetailsFrame || object.frame is CalloutFrame
               ? ComposerObjectCommand.editContainer
               : null,
-          commands: const [ComposerObjectCommand.unwrapContainer],
+          commands: const [
+            ComposerObjectCommand.unwrapContainer,
+            ComposerObjectCommand.moveBlockUp,
+            ComposerObjectCommand.moveBlockDown,
+          ],
         ),
         EditorBlockTarget() => _blockAdapter(
           object.block,
@@ -74,11 +82,16 @@ class ComposerObjectAdapter {
     EditorBlock block, {
     required bool copyable,
   }) {
+    const moveCommands = [
+      ComposerObjectCommand.moveBlockUp,
+      ComposerObjectCommand.moveBlockDown,
+    ];
     final label = composerBlockLabel(block);
     if (block is TextBlock) {
       return ComposerObjectAdapter(
         label,
         primary: ComposerObjectCommand.editText,
+        commands: moveCommands,
       );
     }
     final node = (block as IslandBlock).node;
@@ -86,7 +99,10 @@ class ComposerObjectAdapter {
       return ComposerObjectAdapter(
         label,
         primary: ComposerObjectCommand.previewLivePhoto,
-        commands: [if (copyable) ComposerObjectCommand.editSource],
+        commands: [
+          if (copyable) ComposerObjectCommand.editSource,
+          ...moveCommands,
+        ],
       );
     }
     if (node is ImageGridNode) {
@@ -95,25 +111,34 @@ class ComposerObjectAdapter {
         commands: const [
           ComposerObjectCommand.gridLayout,
           ComposerObjectCommand.splitGrid,
+          ComposerObjectCommand.moveBlockUp,
+          ComposerObjectCommand.moveBlockDown,
         ],
       );
     }
     final editable =
-        copyable && node is! HorizontalRuleNode && node is! BlankLineNode;
+        copyable &&
+        node is! HorizontalRuleNode &&
+        node is! BlankLineNode &&
+        (node is! PluginBlockNode || node.kind.element != null);
     if (composerObjectLink(node) != null) {
+      final isPreviewCard =
+          node is OneboxNode || node is QuoteCardNode || node is LazyVideoNode;
       return ComposerObjectAdapter(
         label,
         primary: ComposerObjectCommand.openLink,
         commands: [
-          if (node is OneboxNode || node is QuoteCardNode)
-            ComposerObjectCommand.removePreview,
+          if (isPreviewCard) ComposerObjectCommand.copyLink,
+          if (isPreviewCard) ComposerObjectCommand.removePreview,
           if (editable) ComposerObjectCommand.editSource,
+          ...moveCommands,
         ],
       );
     }
     return ComposerObjectAdapter(
       label,
       primary: editable ? ComposerObjectCommand.editSource : null,
+      commands: moveCommands,
     );
   }
 }
@@ -121,6 +146,8 @@ class ComposerObjectAdapter {
 String composerContainerLabel(ContainerFrame frame) => switch (frame) {
   QuoteFrame() => '引用',
   QuoteCardFrame() => '引用卡片',
+  TocFrame() => ComposerElement.toc.label(S.current),
+  ExcerptFrame() => S.current.editor_excerpt,
   SpoilerFrame() => '剧透块',
   DetailsFrame() => '折叠详情',
   CalloutFrame() => '提示框',
@@ -140,7 +167,9 @@ String composerBlockLabel(EditorBlock block) => switch (block) {
     BlockquoteNode() => '引用',
     HorizontalRuleNode() => '分隔线',
     BlankLineNode() => '空行',
-    CodeBlockNode(:final language) => language == 'mermaid' ? '流程图' : '代码块',
+    PluginBlockNode(:final kind) => kind.label(S.current),
+    CodeBlockNode(graphvizEngine: != null) => 'Graphviz',
+    CodeBlockNode(:final isMermaid) => isMermaid ? 'Mermaid' : '代码块',
     QuoteCardNode() => '引用卡片',
     SpoilerBlockNode() => '剧透块',
     OneboxNode() => '链接卡片',

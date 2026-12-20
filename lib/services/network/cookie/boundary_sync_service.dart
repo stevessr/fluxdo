@@ -14,6 +14,7 @@ import 'cookie_jar_service.dart';
 import 'cookie_logger.dart';
 import 'raw_cookie_writer.dart';
 import 'strategy/platform_cookie_strategy.dart';
+import 'webview_cookie_priming.dart';
 
 /// 边界同步服务：在登录成功、CF 验证成功等关键时机，
 /// 从 WebView CookieManager 读取 cookie 写入 CookieJar。
@@ -30,6 +31,12 @@ class BoundarySyncService {
   // 读取快照、判定在位值、写入必须串行：否则两个同步都在 jar 空时放行，
   // 较慢的旧快照仍会在新值落库后覆盖它。CDP 与 CookieManager 共用此锁。
   final Lock _syncLock = Lock();
+
+  /// 平台 Cookie 读取单次上限；与 RawCookieWriter 一致，避免平台回调挂起永久锁死 _syncLock。
+  static const Duration defaultReadTimeout = Duration(seconds: 5);
+
+  @visibleForTesting
+  Duration readTimeoutForTesting = defaultReadTimeout;
 
   /// 已记录过的良性双变体签名（会话级，防同一对变体随轮询反复刷日志）。
   final Set<String> _loggedBenignDuplicateSignatures = <String>{};
@@ -59,14 +66,11 @@ class BoundarySyncService {
     } catch (_) {
       if (!io.Platform.isWindows || controller == null) rethrow;
     }
-    if (io.Platform.isWindows && controller != null) {
-      return _jar.readCookieValuesFromController(
-        controller,
-        name,
-        currentUrl: currentUrl,
-      );
-    }
-    return {};
+    return _jar.readCookieValuesFromController(
+      controller,
+      name,
+      currentUrl: currentUrl,
+    );
   }
 
   /// 从 WebView 读取一个 cookie 值，但不写入 CookieJar。
@@ -124,6 +128,8 @@ class BoundarySyncService {
   ///   过滤，排除 WebView 中可能残留的旧变体。与 trusted 同用时，确认的
   ///   cf_clearance 可替换验证期间被普通同步抢先写回的副本。
   /// [throwOnError] 关键同步保留失败信息，避免完成日志把异常误报为成功。
+  /// [requireAuthCookies] 要求本次同步必须从浏览器实际核实到 `_t` 认证 Cookie
+  /// （包含值已与 Jar 一致的情况）；若读取为空或仅同步了非认证 Cookie，则抛出异常。
   Future<void> syncFromWebView({
     String? currentUrl,
     InAppWebViewController? controller,
@@ -131,9 +137,13 @@ class BoundarySyncService {
     Set<String>? excludeCookieNames,
     bool allowLowConfidenceSessionCookies = false,
     int? requestGeneration,
+    bool Function()? isCancelled,
+    Future<void>? cancelFuture,
     bool trusted = false,
+    bool trustAuthCookies = false,
     Map<String, String>? acceptValues,
     bool throwOnError = false,
+    bool requireAuthCookies = false,
   }) => _syncLock.synchronized(
     () => _syncFromWebView(
       currentUrl: currentUrl,
@@ -142,9 +152,13 @@ class BoundarySyncService {
       excludeCookieNames: excludeCookieNames,
       allowLowConfidenceSessionCookies: allowLowConfidenceSessionCookies,
       requestGeneration: requestGeneration,
+      isCancelled: isCancelled,
+      cancelFuture: cancelFuture,
       trusted: trusted,
+      trustAuthCookies: trustAuthCookies,
       acceptValues: acceptValues,
       throwOnError: throwOnError,
+      requireAuthCookies: requireAuthCookies,
     ),
   );
 
@@ -155,33 +169,60 @@ class BoundarySyncService {
     Set<String>? excludeCookieNames,
     bool allowLowConfidenceSessionCookies = false,
     int? requestGeneration,
+    bool Function()? isCancelled,
+    Future<void>? cancelFuture,
     bool trusted = false,
+    bool trustAuthCookies = false,
     Map<String, String>? acceptValues,
     bool throwOnError = false,
+    bool requireAuthCookies = false,
   }) async {
     final url = currentUrl ?? AppConstants.baseUrl;
     final uri = Uri.parse(url);
     final host = uri.host;
 
+    bool isStaleOrCancelled() =>
+        (requestGeneration != null &&
+            !AuthSession().isValid(requestGeneration)) ||
+        (isCancelled?.call() ?? false);
+
+    Future<void>? effectiveCancelFuture;
+    if (cancelFuture != null || requestGeneration != null) {
+      effectiveCancelFuture = Future.any<void>([
+        ?cancelFuture,
+        if (requestGeneration != null)
+          AuthSession().cancelToken.whenCancel.then<void>((_) {}),
+      ]);
+      unawaited(
+        effectiveCancelFuture.then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+
     try {
-      if (requestGeneration != null &&
-          !AuthSession().isValid(requestGeneration)) {
+      if (isStaleOrCancelled()) {
         debugPrint(
-          '[BoundarySync] 跳过过期会话同步: '
+          '[BoundarySync] 跳过过期或已取消的同步: '
           'gen=$requestGeneration current=${AuthSession().generation}',
         );
         return;
       }
 
       if (io.Platform.isWindows && controller != null) {
+        final cdpVerifiedAuthNames = <String>{};
         final synced = await _jar.syncCriticalCookiesFromController(
           controller,
           currentUrl: url,
           cookieNames: cookieNames,
           excludeCookieNames: excludeCookieNames,
+          requestGeneration: requestGeneration,
+          isCancelled: isCancelled,
+          cancelFuture: effectiveCancelFuture,
+          readTimeout: readTimeoutForTesting,
           trusted: trusted,
+          trustAuthCookies: trustAuthCookies,
           acceptValues: acceptValues,
           throwOnError: throwOnError,
+          verifiedAuthNames: cdpVerifiedAuthNames,
           shouldSyncCookie: (name, value) => _shouldSyncCookie(
             name,
             value,
@@ -190,7 +231,14 @@ class BoundarySyncService {
             acceptValues: acceptValues,
           ),
         );
+        if (isStaleOrCancelled()) return;
+        final hasVerifiedAuth = cdpVerifiedAuthNames.contains('_t');
         if (synced > 0) {
+          if ((trustAuthCookies || trusted) && hasVerifiedAuth) {
+            WebViewCookiePriming.instance.clearAuthForwardSyncBlock(
+              requestGeneration ?? AuthSession().generation,
+            );
+          }
           final syncedDetails = await _jar.getCookieDiagnosticsForRequest(
             uri,
             names: cookieNames,
@@ -203,15 +251,32 @@ class BoundarySyncService {
             url: url,
             cookieDetails: syncedDetails,
           );
-          return;
+          if (!requireAuthCookies || hasVerifiedAuth) {
+            return;
+          }
         }
+        if (isStaleOrCancelled()) return;
       }
 
-      // 通过 strategy 读取（Linux 用 getAllCookies 兜底）
-      final webViewCookies = await _strategy.readCookiesFromWebView(
+      // 通过 strategy 读取（Linux 用 getAllCookies 兜底），同时受取消信号和读取超时约束，
+      // 防止平台回调永久挂起时锁死全局 _syncLock。
+      final readFuture = _strategy.readCookiesFromWebView(
         _jar.webViewCookieManager,
         url,
       );
+      unawaited(readFuture.then<void>((_) {}, onError: (Object _) {}));
+      final webViewCookies = await _awaitReadWithCancelAndTimeout(
+        readFuture,
+        cancelFuture: effectiveCancelFuture,
+        timeout: readTimeoutForTesting,
+      );
+      if (webViewCookies == null || isStaleOrCancelled()) {
+        debugPrint(
+          '[BoundarySync] 读取阶段已取消或会话失效，放弃本次同步: '
+          'gen=$requestGeneration current=${AuthSession().generation}',
+        );
+        return;
+      }
       final cookiesToPersist = <Cookie>[];
       final cookieGroups = <String, List<Cookie>>{};
 
@@ -260,6 +325,8 @@ class BoundarySyncService {
       }
 
       final toSave = <io.Cookie>[];
+      final verifiedAuthNames = <String>{};
+      final pendingAuthNames = <String>{};
       final forcedHostOnlySessionCookies = <Map<String, dynamic>>[];
 
       for (final wc in cookiesToPersist) {
@@ -271,9 +338,11 @@ class BoundarySyncService {
           wc.name,
         );
         final lowConfidenceSnapshot = _isLowConfidenceWebViewCookie(wc);
+        final acceptLowConfidenceSession =
+            allowLowConfidenceSessionCookies || trustAuthCookies;
         if (isSessionCookie &&
             lowConfidenceSnapshot &&
-            !allowLowConfidenceSessionCookies) {
+            !acceptLowConfidenceSession) {
           debugPrint('[BoundarySync] ${wc.name}: 跳过低置信度会话 Cookie 快照');
           continue;
         }
@@ -286,6 +355,18 @@ class BoundarySyncService {
           acceptValues: acceptValues,
         )) {
           continue;
+        }
+
+        // 旧 Android 等低置信度快照缺少 path/secure/httpOnly/expiresDate 时，
+        // 先读取 jar 中已有的权威条目，保留既有作用域与持久化有效期，
+        // 避免接受轮换新值时把持久化 _t 退化为内存会话 Cookie。
+        CanonicalCookie? existingCanonical;
+        if (isSessionCookie &&
+            (wc.path == null ||
+                wc.isSecure == null ||
+                wc.isHttpOnly == null ||
+                wc.expiresDate == null)) {
+          existingCanonical = await _jar.getCanonicalCookie(wc.name);
         }
 
         // domain 处理：优先用平台返回值，旧 Android 兜底
@@ -341,18 +422,35 @@ class BoundarySyncService {
           cookie = io.Cookie(wc.name, CookieValueCodec.encode(value));
         }
         cookie
-          ..path = wc.path ?? '/'
+          ..path = wc.path ?? existingCanonical?.path ?? '/'
           ..secure =
-              wc.isSecure ?? (isSessionCookie ? uri.scheme == 'https' : false)
+              wc.isSecure ??
+              existingCanonical?.secure ??
+              (isSessionCookie ? uri.scheme == 'https' : false)
           ..httpOnly =
               wc.isHttpOnly ??
-              (isSessionCookie && allowLowConfidenceSessionCookies);
+              existingCanonical?.httpOnly ??
+              (isSessionCookie && acceptLowConfidenceSession);
         if (domain != null && domain.trim().isNotEmpty) {
           cookie.domain = domain;
         }
 
-        if (wc.expiresDate != null) {
-          cookie.expires = DateTime.fromMillisecondsSinceEpoch(wc.expiresDate!);
+        final parsedExpires = CookieJarService.parseWebViewCookieExpires(
+          wc.expiresDate,
+        );
+        if (parsedExpires != null) {
+          cookie.expires = parsedExpires;
+        } else if (isSessionCookie &&
+            lowConfidenceSnapshot &&
+            existingCanonical != null &&
+            !existingCanonical.isExpired &&
+            existingCanonical.effectiveExpiresAt != null) {
+          cookie.expires = existingCanonical.effectiveExpiresAt;
+        } else if ((trusted || trustAuthCookies) && wc.name == '_t') {
+          // jar 里原来没有（或已过期）的 `_t`，WebView 又没给过期时间：
+          // 可信写回时按 60 天兜底，否则写出的是不落盘的会话 cookie，
+          // 刚救回来的会话下次冷启动又丢
+          cookie.expires = await _jar.resolveSessionTokenExpiryFor(null);
         }
 
         if (isSessionCookie &&
@@ -362,22 +460,42 @@ class BoundarySyncService {
               domain: domain,
               path: cookie.path ?? '/',
               requestHost: host,
+              requirePersistentToken: wc.name == '_t' && cookie.expires != null,
             )) {
+          if (CookieJarService.authCookieNames.contains(wc.name)) {
+            verifiedAuthNames.add(wc.name);
+          }
           continue;
         }
 
         toSave.add(cookie);
+        if (CookieJarService.authCookieNames.contains(wc.name)) {
+          pendingAuthNames.add(wc.name);
+        }
       }
 
       if (toSave.isEmpty) {
-        debugPrint('[BoundarySync] 未从 WebView 读取到有效 cookie: url=$url');
+        if (isStaleOrCancelled()) return;
+        final hasVerifiedAuth = verifiedAuthNames.contains('_t');
+        if ((trustAuthCookies || trusted) && hasVerifiedAuth) {
+          WebViewCookiePriming.instance.clearAuthForwardSyncBlock(
+            requestGeneration ?? AuthSession().generation,
+          );
+        }
+        if (requireAuthCookies && !hasVerifiedAuth) {
+          throw StateError('未从 WebView 读取到有效认证 Cookie (_t)');
+        }
+        debugPrint(
+          hasVerifiedAuth
+              ? '[BoundarySync] WebView 认证 Cookie 已与 Jar 一致: url=$url'
+              : '[BoundarySync] 未从 WebView 读取到有效 cookie: url=$url',
+        );
         return;
       }
 
-      if (requestGeneration != null &&
-          !AuthSession().isValid(requestGeneration)) {
+      if (isStaleOrCancelled()) {
         debugPrint(
-          '[BoundarySync] 跳过过期会话写入: '
+          '[BoundarySync] 跳过过期或已取消的写入: '
           'gen=$requestGeneration current=${AuthSession().generation}',
         );
         return;
@@ -385,21 +503,44 @@ class BoundarySyncService {
 
       if (!_jar.isInitialized) await _jar.initialize();
       final jar = _jar.cookieJar;
-      if (trusted && jar is EnhancedPersistCookieJar) {
+      if (jar is EnhancedPersistCookieJar && (trusted || trustAuthCookies)) {
         final remaining = [...toSave];
-        if (acceptValues?['cf_clearance'] != null) {
+        if (trusted && acceptValues?['cf_clearance'] != null) {
           final verified = toSave
               .where((cookie) => cookie.name == 'cf_clearance')
               .map((cookie) => SetCookieParser.fromIoCookie(cookie, uri: uri))
               .toList();
           if (verified.isNotEmpty) {
+            if (isStaleOrCancelled()) return;
             // 旧分区副本的 expires 可能更晚。确认值落库时原子替换所有
             // 同名变体，避免请求选优再次选中旧值；不向 WebView 回灌。
             await jar.replaceByNameForSite(uri, 'cf_clearance', verified);
             remaining.removeWhere((cookie) => cookie.name == 'cf_clearance');
           }
         }
-        await jar.saveFromResponseTrusted(uri, remaining, trusted: true);
+        if (isStaleOrCancelled()) return;
+        if (trusted) {
+          if (remaining.isNotEmpty) {
+            await jar.saveFromResponseTrusted(uri, remaining, trusted: true);
+          }
+        } else {
+          final authCookies = <io.Cookie>[];
+          final otherCookies = <io.Cookie>[];
+          for (final cookie in remaining) {
+            if (CookieJarService.authCookieNames.contains(cookie.name)) {
+              authCookies.add(cookie);
+            } else {
+              otherCookies.add(cookie);
+            }
+          }
+          if (otherCookies.isNotEmpty) {
+            await jar.saveFromResponse(uri, otherCookies);
+          }
+          if (authCookies.isNotEmpty) {
+            if (isStaleOrCancelled()) return;
+            await jar.saveFromResponseTrusted(uri, authCookies, trusted: true);
+          }
+        }
       } else {
         await jar.saveFromResponse(uri, toSave);
       }
@@ -411,6 +552,14 @@ class BoundarySyncService {
         await _jar.enforceAuthCookiePolicy(
           reason: 'boundary_sync',
           names: authNames,
+        );
+      }
+      if (isStaleOrCancelled()) return;
+      verifiedAuthNames.addAll(pendingAuthNames);
+      final hasVerifiedAuth = verifiedAuthNames.contains('_t');
+      if ((trustAuthCookies || trusted) && hasVerifiedAuth) {
+        WebViewCookiePriming.instance.clearAuthForwardSyncBlock(
+          requestGeneration ?? AuthSession().generation,
         );
       }
       final syncedDetails = await _jar.getCookieDiagnosticsForRequest(
@@ -430,10 +579,46 @@ class BoundarySyncService {
             'forcedHostOnlySessionCookies': forcedHostOnlySessionCookies,
         },
       );
+      if (requireAuthCookies && !hasVerifiedAuth) {
+        throw StateError('未从 WebView 读取到有效认证 Cookie (_t)');
+      }
     } catch (e) {
       CookieLogger.error(operation: 'boundary_sync', error: e.toString());
       if (throwOnError) rethrow;
     }
+  }
+
+  Future<T?> _awaitReadWithCancelAndTimeout<T>(
+    Future<T> pending, {
+    Future<void>? cancelFuture,
+    required Duration timeout,
+  }) {
+    final timed = pending.timeout(timeout);
+    if (cancelFuture == null) return timed;
+    Completer<T?>? active = Completer<T?>();
+    final future = active.future;
+    void finishValue(T? value) {
+      final completer = active;
+      active = null;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(value);
+      }
+    }
+
+    void finishError(Object error, StackTrace stackTrace) {
+      final completer = active;
+      active = null;
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+
+    timed.then(finishValue, onError: finishError);
+    cancelFuture.then<void>(
+      (_) => finishValue(null),
+      onError: (Object _) => finishValue(null),
+    );
+    return future;
   }
 
   Future<bool> _shouldSyncCookie(
@@ -488,20 +673,25 @@ class BoundarySyncService {
   }
 
   Cookie? _selectBestSessionCookie(List<Cookie> cookies, String requestHost) {
-    if (cookies.isEmpty) return null;
-    final candidates = [...cookies]
-      ..sort((a, b) {
-        final scoreDiff =
-            _scoreSessionCookie(b, requestHost) -
-            _scoreSessionCookie(a, requestHost);
-        if (scoreDiff != 0) return scoreDiff;
+    final now = DateTime.now();
+    final candidates =
+        cookies.where((cookie) {
+          final expiry = CookieJarService.parseWebViewCookieExpires(
+            cookie.expiresDate,
+          );
+          return expiry == null || expiry.isAfter(now);
+        }).toList()..sort((a, b) {
+          final scoreDiff =
+              _scoreSessionCookie(b, requestHost) -
+              _scoreSessionCookie(a, requestHost);
+          if (scoreDiff != 0) return scoreDiff;
 
-        final pathDiff = (b.path?.length ?? 1).compareTo(a.path?.length ?? 1);
-        if (pathDiff != 0) return pathDiff;
+          final pathDiff = (b.path?.length ?? 1).compareTo(a.path?.length ?? 1);
+          if (pathDiff != 0) return pathDiff;
 
-        return (b.value?.length ?? 0).compareTo(a.value?.length ?? 0);
-      });
-    return candidates.first;
+          return (b.value?.length ?? 0).compareTo(a.value?.length ?? 0);
+        });
+    return candidates.isEmpty ? null : candidates.first;
   }
 
   Cookie? _selectBestWebViewCookie(List<Cookie> cookies, String requestHost) {
@@ -538,13 +728,6 @@ class BoundarySyncService {
     var score = 0;
     final value = cookie.value?.toString() ?? '';
     if (value.isNotEmpty) score += 100000;
-
-    final expires = CookieJarService.parseWebViewCookieExpires(
-      cookie.expiresDate,
-    );
-    if (expires == null || expires.isAfter(DateTime.now())) {
-      score += 50000;
-    }
 
     final normalizedDomain = CookieJarService.normalizeWebViewCookieDomain(
       cookie.domain,
@@ -605,9 +788,14 @@ class BoundarySyncService {
     required String? domain,
     required String path,
     required String requestHost,
+    required bool requirePersistentToken,
   }) async {
     final existing = await _jar.getCanonicalCookie(name);
     if (existing == null || existing.value != value) return false;
+    // 同值也可能需要把内存中的会话 Cookie 补写到磁盘。
+    if (requirePersistentToken && existing.effectiveExpiresAt == null) {
+      return false;
+    }
     if (existing.path != path) return false;
 
     final nextHostOnly = domain == null || domain.trim().isEmpty;

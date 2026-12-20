@@ -1,5 +1,6 @@
-import 'dart:async' show Timer, unawaited;
+import 'dart:async' show Completer, Timer, unawaited;
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
@@ -7,7 +8,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/gestures.dart' show PointerDeviceKind, kPrimaryButton;
+import 'package:flutter/gestures.dart'
+    show
+        DragStartBehavior,
+        PointerDeviceKind,
+        SerialTapGestureRecognizer,
+        kPrimaryButton,
+        kTouchSlop;
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:material_ui/material_ui.dart';
 import 'package:app_icons/app_icons.dart';
@@ -22,7 +29,8 @@ import '../services/blob_image_cache.dart' show SvgImageResponse;
 import '../services/dynamic_content_suspension_service.dart';
 import '../services/image_decode_spec_memo.dart';
 import '../services/image_predecode_controller.dart';
-import '../services/svg_image_cache.dart';
+import '../services/image_region_decoder.dart';
+import '../services/prepared_svg.dart';
 import '../utils/double_tap_zoom_controller.dart';
 import '../utils/hero_visibility_controller.dart';
 import '../utils/image_save_utils.dart';
@@ -46,8 +54,10 @@ import '../providers/theme_provider.dart' show sharedPreferencesProvider;
 import '../providers/core_providers.dart';
 import '../services/toast_service.dart';
 import '../utils/platform_utils.dart';
+import '../utils/responsive.dart' show Breakpoints;
 import '../utils/share_utils.dart';
 import '../widgets/common/app_bottom_sheet.dart';
+import '../widgets/common/fading_edge_scroll_view.dart';
 import '../widgets/common/hero_image.dart';
 import '../widgets/common/image_context_menu.dart';
 import '../widgets/common/image_live_overlay.dart';
@@ -60,10 +70,14 @@ import 'package:m3e_ui/m3e_ui.dart';
 import '../l10n/s.dart';
 
 part 'image_viewer_memory_source.dart';
+part 'image_viewer_gallery_counter.dart';
+part 'image_viewer_gallery_grid.dart';
+part 'image_viewer_region.dart';
 
 class ImageViewerPage extends ConsumerStatefulWidget {
   final String? imageUrl;
   final Uint8List? imageBytes;
+  final ViewerMemoryImage? _prepared;
 
   /// 由调用方读取图片，查看器不接触 URL、凭据或网络缓存。
   /// 首次打开和用户重试时调用；适用于有独立访问策略的图片来源。
@@ -82,6 +96,9 @@ class ImageViewerPage extends ConsumerStatefulWidget {
 
   /// 缩略图 URL，加载原图时先显示缩略图避免闪烁
   final String? thumbnailUrl;
+
+  /// 点击时源图的实际解码规格，仅用于初始页。相同 URL 可同时有多个尺寸。
+  final ImageProvider? thumbnailProvider;
 
   /// 画廊中每张图片的缩略图 URL 列表
   final List<String>? thumbnailUrls;
@@ -104,6 +121,7 @@ class ImageViewerPage extends ConsumerStatefulWidget {
     super.key,
     this.imageUrl,
     this.imageBytes,
+    this._prepared,
     this.imageLoader,
     this.heroTag,
     this.galleryImages,
@@ -113,13 +131,19 @@ class ImageViewerPage extends ConsumerStatefulWidget {
     this.enableShare = false,
     this.onReply,
     this.thumbnailUrl,
+    this.thumbnailProvider,
     this.thumbnailUrls,
     this.filenames,
     this.heroSourceFit,
     this.heroSourceRadius = 0,
     this.heroSourceCircular = false,
-  }) : assert(imageUrl != null || imageBytes != null || imageLoader != null),
-       assert(imageLoader == null || (imageUrl == null && imageBytes == null));
+  }) : assert(
+         (imageUrl == null ? 0 : 1) +
+                 (imageBytes == null ? 0 : 1) +
+                 (imageLoader == null ? 0 : 1) +
+                 (_prepared == null ? 0 : 1) ==
+             1,
+       );
 
   /// 查看器路由的黑底/整页淡入淡出曲线:
   /// - push：前 72%（~180ms）快速立住黑底，干脆利落；
@@ -218,6 +242,7 @@ class ImageViewerPage extends ConsumerStatefulWidget {
     int initialIndex = 0,
     bool enableShare = false,
     String? thumbnailUrl,
+    ImageProvider? thumbnailProvider,
     List<String>? thumbnailUrls,
     List<String?>? filenames,
     BoxFit? heroSourceFit,
@@ -235,7 +260,8 @@ class ImageViewerPage extends ConsumerStatefulWidget {
       heroTag = null;
       heroTags = null;
     }
-    final hasRouteHero = heroTag != null || (heroTags?.isNotEmpty ?? false);
+    final hasRouteHero =
+        heroTag != null || (heroTags?.isNotEmpty ?? false);
     final reply = ImageReplyScope.resolve(context);
     final svgSession = SvgPresentationScope.of(context);
     final svgRevision = SvgPresentationScope.revisionOf(context);
@@ -265,6 +291,7 @@ class ImageViewerPage extends ConsumerStatefulWidget {
                     }
                   },
             thumbnailUrl: thumbnailUrl,
+            thumbnailProvider: thumbnailProvider,
             thumbnailUrls: thumbnailUrls,
             filenames: filenames,
             heroSourceFit: heroSourceFit,
@@ -273,19 +300,11 @@ class ImageViewerPage extends ConsumerStatefulWidget {
           ),
         );
       },
-      transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-          buildPredictiveBackPageTransitions(
-            context,
-            animation,
-            secondaryAnimation,
-            child,
-            // 透明路由用 fade（无 Hero 入口叠加轻盈微缩放）；手势期同样由手势进度驱动。
-            transitionBuilder: (_, animation, _, child) => _RouteFade(
-              animation: animation,
-              enableScale: !hasRouteHero,
-              child: child,
-            ),
-          ),
+      transitionsBuilder: (_, animation, _, child) => _RouteFade(
+        animation: animation,
+        enableScale: !hasRouteHero,
+        child: child,
+      ),
     );
     final markdown = await Navigator.push<String>(context, route);
     await route.completed;
@@ -296,6 +315,48 @@ class ImageViewerPage extends ConsumerStatefulWidget {
   static Future<void> openBytes(BuildContext context, Uint8List bytes) =>
       _openMemory(context, ImageViewerPage(imageBytes: bytes));
 
+  /// 立即取得独立句柄。来源离屏、重新排版或被编辑都不会影响大图。
+  static Future<void> openDecoded(BuildContext context, ui.Image image) =>
+      _openPrepared(context, ViewerMemoryImage._decoded(image.clone()));
+
+  /// 只记录一次绘制指令，缩放时由画布按当前倍率绘制。
+  static Future<void> openCanvas(
+    BuildContext context, {
+    required Size size,
+    required void Function(Canvas, Size) paint,
+    required Future<Uint8List> Function() exportPng,
+  }) {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..clipRect(Offset.zero & size);
+    try {
+      paint(canvas, size);
+    } catch (_) {
+      recorder.endRecording().dispose();
+      rethrow;
+    }
+    return _openPrepared(
+      context,
+      ViewerMemoryImage._vector(
+        (picture: recorder.endRecording(), size: size),
+        exportPng,
+      ),
+    );
+  }
+
+  static Future<void> _openPrepared(
+    BuildContext context,
+    ViewerMemoryImage image,
+  ) async {
+    try {
+      await _openMemory(
+        context,
+        ImageViewerPage(prepared: image, enableShare: true),
+      );
+    } finally {
+      image._dispose();
+    }
+  }
+
   /// 打开受控来源的大图。加载、重试与图片操作均复用同一份内存数据。
   static Future<void> openWithLoader(
     BuildContext context, {
@@ -305,22 +366,13 @@ class ImageViewerPage extends ConsumerStatefulWidget {
   }) async {
     final loaded = <Uint8List>[];
     try {
-      await _openMemory(
-        context,
-        ImageViewerPage(
-          imageLoader: () async {
-            final bytes = await loadImage();
-            if (evictOnClose) loaded.add(bytes);
-            return bytes;
-          },
-          enableShare: true,
-        ),
-        closeWhen: closeWhen,
-      );
+      await _openMemory(context, ImageViewerPage(imageLoader: () async {
+        final bytes = await loadImage();
+        if (evictOnClose) loaded.add(bytes);
+        return bytes;
+      }, enableShare: true), closeWhen: closeWhen);
     } finally {
-      for (final bytes in loaded) {
-        await MemoryImage(bytes).evict();
-      }
+      for (final bytes in loaded) { await MemoryImage(bytes).evict(); }
     }
   }
 
@@ -339,18 +391,8 @@ class ImageViewerPage extends ConsumerStatefulWidget {
       pageBuilder: (context, animation, secondaryAnimation) {
         return page;
       },
-      transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-          buildPredictiveBackPageTransitions(
-            context,
-            animation,
-            secondaryAnimation,
-            child,
-            transitionBuilder: (_, animation, _, child) => _RouteFade(
-              animation: animation,
-              enableScale: true,
-              child: child,
-            ),
-          ),
+      transitionsBuilder: (_, animation, _, child) =>
+          _RouteFade(animation: animation, enableScale: true, child: child),
     );
     if (closeWhen != null) {
       unawaited(
@@ -359,7 +401,9 @@ class ImageViewerPage extends ConsumerStatefulWidget {
         }),
       );
     }
-    return navigator.push(route);
+    final popped = navigator.push(route);
+    // pop 返回时退场动画仍在绘制，必须等路由移除后才能释放像素和画布。
+    return page._prepared == null ? popped : route.completed;
   }
 
   @override
@@ -516,11 +560,10 @@ class _DesktopChromeSlideState extends State<_DesktopChromeSlide> {
 
 class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     with TickerProviderStateMixin, DoubleTapZoomMixin, WidgetsBindingObserver {
-  _ViewerMemoryImage? _memoryImage;
+  ViewerMemoryImage? _memoryImage;
   final _memoryRetryKey = GlobalKey();
   bool _memoryLoading = false;
-  bool get _usesMemory =>
-      widget.imageBytes != null || widget.imageLoader != null;
+  bool get _usesMemory => widget.imageUrl == null;
   bool get _imageToolsAvailable => !_usesMemory || _memoryImage != null;
 
   int get _viewerMaxDimension => (View.of(context).physicalSize.longestSide * 3)
@@ -538,7 +581,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
           ? Future.value(widget.imageBytes!)
           : widget.imageLoader!());
       if (!mounted) return;
-      final image = await _ViewerMemoryImage.prepare(
+      final image = await ViewerMemoryImage._prepare(
         bytes,
         _viewerMaxDimension,
       );
@@ -581,6 +624,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   );
 
   late int currentIndex;
+  final _opening = Completer<void>();
+  Future<void>? _initialDecodeDelay;
   final _predecoder = ImagePredecodeController();
   final _dismissOffset = ValueNotifier(Offset.zero);
   // 工具栏在页面与飞行层间交接时延续点按显隐动画和按钮焦点。
@@ -601,7 +646,10 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   final _liveOverlayMode = ValueNotifier<ImageLiveOverlayMode?>(null);
   final _liveOverlayKey = GlobalKey<ImageLiveOverlayState>();
   final _desktopCanvasKey = GlobalKey();
-  final _thumbScrollController = ScrollController();
+  static const _thumbSize = 48.0;
+  static const _thumbExtent = _thumbSize + 8; // 两侧各 4px 的留白
+  static const _thumbInset = 2.0;
+  ScrollController? _thumbScrollController;
   final Map<int, int> _pageRotations = {};
   final Map<int, Size> _pageNaturalSizes = {};
   final _naturalSizeNotifier = ValueNotifier<Size?>(null);
@@ -652,33 +700,41 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   ModalRoute<dynamic>? _route;
   ValueListenable<bool>? _navUserGesture;
 
+  final Map<int, _ViewerRegion> _regions = {};
+
+  double get _defaultMaxScale {
+    if (widget._prepared case final image?) {
+      return image.vector != null ? 16 : 10;
+    }
+    return PlatformUtils.isDesktop ? 8 : (_usesMemory ? 5 : 4);
+  }
+
+  GestureConfig _viewerConfig(bool inPageView, double maxScale) => GestureConfig(
+    minScale: 1,
+    initialScale: 1,
+    animationMinScale: 0.35,
+    doubleTapDragZoom: !PlatformUtils.isDesktop,
+    maxScale: maxScale,
+    animationMaxScale: maxScale + 0.5,
+    inertialSpeed: 500,
+    inPageView: inPageView,
+    initialAlignment: InitialAlignment.center,
+    hitTestBehavior: HitTestBehavior.opaque,
+    reverseMousePointerScrollDirection: true,
+  );
+
   ImageGestureController _obtainGestureController(
     int index, {
     required bool inPageView,
-    double maxScale = 4.0,
-    double animationMaxScale = 4.5,
   }) {
-    final effectiveMax = PlatformUtils.isDesktop ? 8.0 : maxScale;
-    final effectiveAnimMax = PlatformUtils.isDesktop ? 8.5 : animationMaxScale;
     final controller = _gestureControllers.putIfAbsent(
       index,
       () => ImageGestureController(
-        config: GestureConfig(
-          minScale: 0.9,
-          animationMinScale: 0.7,
-          maxScale: effectiveMax,
-          animationMaxScale: effectiveAnimMax,
-          speed: 1.0,
-          inertialSpeed: 500.0,
-          initialScale: 1.0,
-          inPageView: inPageView,
-          initialAlignment: InitialAlignment.center,
-          hitTestBehavior: HitTestBehavior.opaque,
-          reverseMousePointerScrollDirection: true,
-        ),
+        config: _viewerConfig(inPageView, _defaultMaxScale),
       ),
     );
-    if (index == (_usesMemory ? 0 : currentIndex)) {
+    // 只有桌面端工具栏需要跟踪缩放百分比，移动端的显隐由单击控制。
+    if (PlatformUtils.isDesktop && index == _activePageIndex) {
       _bindObservedGestureController(controller);
     }
     return controller;
@@ -731,23 +787,23 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   /// HeroImage 的 shuttle 生效(带同款裁切插值),双向一致。
   Widget _buildViewerHero({
     required String tag,
-    required String? thumbUrl,
+    required ImageProvider? thumbnail,
     required Widget child,
   }) {
     final bool coverSource =
         widget.heroSourceFit == BoxFit.cover || widget.heroSourceCircular;
-    // 自绘飞行体需要一个位图源;没有缩略图只能退回 child
-    final bool useFlightImage =
-        thumbUrl != null && !DiscourseSvgView.isKnownSvg(thumbUrl);
     return Hero(
       tag: tag,
+      // Flutter 使用目标端的矩形插值器。打开和返回都要指定直线轨迹，
+      // 否则打开时两个对角会沿不同的圆弧移动，图像中心和尺寸一起漂移。
+      createRectTween: viewerHeroRectTween,
       // 预测返回是 user gesture 转场,不开这个标记 Hero 不飞
       // (与所有源端 Hero 配对开启,见 hero_image/discourse_image 等)
       transitionOnUserGestures: true,
       // 飞行层接管工具栏，页面端只占位，避免两层半透明渐变叠加。
       placeholderBuilder: (_, size, _) => SizedBox.fromSize(size: size),
       flightShuttleBuilder: ViewerHeroForeground.wrapFlight(
-        !useFlightImage
+        thumbnail == null
             ? (_, _, _, _, _) => child
             : (flightContext, animation, direction, fromContext, toContext) {
                 // animation 为路由原始动画,值语义恒为「0=贴源,1=在查看器」。
@@ -789,7 +845,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                     ? (fromContext.widget as Hero).child
                     : child;
                 return CoverContainFlightImage(
-                  image: _thumbnailProvider(thumbUrl),
+                  image: thumbnail,
                   animation: needsProgress
                       ? animation
                       : kAlwaysCompleteAnimation,
@@ -813,41 +869,31 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
   }
 
-  /// 查看器主图解码上限:等比 clamp 到屏幕长边×3(且 ≤8192,常见 GPU
-  /// 纹理上限)。只有病态大图(8K 级手机直出原图)会被降采样 —— 全尺寸
-  /// 解码这类图会产生 100ms+ 的同步纹理上传,独占 raster 线程期间全 app
-  /// 掉帧(诊断实测单帧 raster 148ms、后续帧排队 300ms)。maxScale 4.0
-  /// 的放大浏览下该上限内清晰度无感知差异。
-  // 同一次查看会话固定解码规格；窗口 resize 只改变绘制布局，
-  // 不更换 ResizeImageKey，也不打断当前原图或相邻预解码。
-  int? _viewerDecodeExtent;
-  final Map<(String, DownloadPriority), ResizeImage> _viewerProviders = {};
-
+  /// 预览仍限制在屏幕长边的三倍以内。大图放大后单独解码可见区域。
   ResizeImage _clampedViewerProvider(
     String url, {
     DownloadPriority priority = DownloadPriority.high,
+    Future<void>? decodeAfter,
   }) {
-    final longestPx = _viewerDecodeExtent ??=
-        (View.of(context).physicalSize.longestSide * 3)
-            .clamp(2048.0, 8192.0)
-            .round();
-    return _viewerProviders.putIfAbsent(
-      (url, priority),
-      () => ResizeImage(
-        discourseImageProvider(
-          url,
-          bucket: BlobImageCache.originalBucket,
-          // 用户主动点开的大图,插到所有预建/预取前面
-          priority: priority,
-        ),
-        width: longestPx,
-        height: longestPx,
-        policy: ResizeImagePolicy.fit,
+    final longestPx = _viewerMaxDimension;
+    return ResizeImage(
+      discourseImageProvider(
+        url,
+        bucket: BlobImageCache.originalBucket,
+        // 用户主动点开的大图,插到所有预建/预取前面
+        priority: priority,
+        decodeAfter: decodeAfter,
       ),
+      width: longestPx,
+      height: longestPx,
+      policy: ResizeImagePolicy.fit,
     );
   }
 
   /// 复用源图的实际 provider，包含头像 bucket、解码尺寸和自定义解码器。
+  ImageProvider? _sourceThumbnail(int index) =>
+      index == widget.initialIndex ? widget.thumbnailProvider : null;
+
   ImageProvider _thumbnailProvider(String url) {
     final source = ImageDecodeSpecMemo.peek(url);
     if (source != null) return source;
@@ -857,16 +903,78 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     return discourseImageProvider(url);
   }
 
-  /// 为主图解析首帧零闪烁占位 provider：优先用显式传入的缩略图 URL，
-  /// 未传入时也尝试从 [ImageDecodeSpecMemo] 同步复用源图已解码缓存。
-  ImageProvider? _resolvePlaceholderProvider(String mainUrl, String? thumbUrl) {
-    if (thumbUrl != null) return _thumbnailProvider(thumbUrl);
-    return ImageDecodeSpecMemo.peek(mainUrl);
+  /// 正文单图和画廊、手机和桌面共用一次缩略图解析。飞行体与占位层
+  /// 使用同一 provider，避免相同地址的其他尺寸覆盖 URL 备忘后重新解码。
+  Widget _buildNetworkImage({
+    required String url,
+    required int index,
+    required String? heroTag,
+    required bool inPageView,
+  }) {
+    final desktop = PlatformUtils.isDesktop;
+    final thumbUrl = _getThumbnailForIndex(index);
+    // 即使缩略图与原图同 URL，缓存分区和解码尺寸也可能不同。
+    final thumbnail =
+        _sourceThumbnail(index) ??
+        (thumbUrl == null
+            ? ImageDecodeSpecMemo.peek(url)
+            : _thumbnailProvider(thumbUrl));
+    final isSvg = DiscourseSvgView.isKnownSvg(url);
+    final flightImage =
+        heroTag == null || DiscourseSvgView.isKnownSvg(thumbUrl ?? url)
+        ? null
+        : thumbnail;
+    final delayDecode =
+        index == widget.initialIndex &&
+        !_opening.isCompleted &&
+        !isSvg &&
+        flightImage != null;
+    // 原图立即高优下载。缩略图已解码时，等飞行结束再让原图解码和上传纹理。
+    // 命中原图内存缓存时不会调用解码器，仍可同步接管。
+    if (delayDecode) {
+      _initialDecodeDelay ??= _waitForFlight(flightImage);
+    }
+    return GestureImageView(
+      image: _clampedViewerProvider(
+        url,
+        decodeAfter: delayDecode ? _initialDecodeDelay : null,
+      ),
+      contentBuilder: isSvg ? (context, _) => _buildSvgFallback(url) : null,
+      placeholder: thumbnail,
+      controller: _obtainGestureController(index, inPageView: inPageView),
+      fit: BoxFit.contain,
+      enableSlideOutPage: !desktop,
+      inPageView: inPageView,
+      heroBuilder: heroTag == null
+          ? null
+          : (child) => _buildViewerHero(
+              tag: heroTag,
+              thumbnail: flightImage,
+              child: child,
+            ),
+      onDoubleTap: (state) => _zoomImage(state, index, url: url),
+      onImageLoaded: (info) => _imageReady(index, info, url: url),
+      decodeFallbackBuilder: (context, _, error) =>
+          _buildSvgFallback(url, error),
+      progressBuilder: _buildImageLoadingProgress,
+      // 避免飞行期间耗尽本地解码的宽限期，落位时闪出进度环。
+      progressDelay:
+          GestureImageView.defaultProgressDelay +
+          (delayDecode
+              ? _route?.transitionDuration ?? Duration.zero
+              : Duration.zero),
+    );
   }
 
-  String? _resolveFlightThumbUrl(String mainUrl, String? thumbUrl) {
-    if (thumbUrl != null) return thumbUrl;
-    return ImageDecodeSpecMemo.peek(mainUrl) != null ? mainUrl : null;
+  Future<void> _waitForFlight(ImageProvider thumbnail) async {
+    final status = await thumbnail.obtainCacheStatus(
+      configuration: createLocalImageConfiguration(context),
+      handleError: (_, _) {},
+    );
+    // 源图还在下载或缓存已丢失时不等待，避免延迟首张可显示的图片。
+    if (status != null && status.tracked && !status.pending) {
+      await _opening.future;
+    }
   }
 
   /// 下滑关闭判定:惯性投影终点法。
@@ -912,8 +1020,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
         : 1.0;
     // 退场黑底淡出露出底页顶栏，或下拉使背景低于半透明时，提前交还状态栏样式给底页，
     // 避免浅色主题下白色状态栏图标在白底上短暂隐身再突跳。
-    final shouldUseLight =
-        (!exiting || routeValue >= 0.72) && slideOpacity >= 0.5;
+    final shouldUseLight = (!exiting || routeValue >= 0.72) && slideOpacity >= 0.5;
     if (_useLightStatusBar.value != shouldUseLight) {
       _useLightStatusBar.value = shouldUseLight;
     }
@@ -974,10 +1081,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
     currentIndex = widget.initialIndex;
     _activeHeroPage = ValueNotifier(currentIndex);
+    _memoryImage = widget._prepared;
     if (widget.imageBytes case final bytes?) {
       // 已有位图立即显示；SVG 需先转换为不含外链资源的本地位图。
       if (!SvgUtils.isSvgBytes(bytes)) {
-        _memoryImage = _ViewerMemoryImage(bytes);
+        _memoryImage = ViewerMemoryImage._bytes(bytes);
       }
     }
     if (_usesMemory && _memoryImage == null) {
@@ -985,8 +1093,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     }
     // 初始化双击缩放
     initDoubleTapZoom();
-    // 预加载相邻图片
-    _preloadAdjacentImages();
     // 必须推迟到首帧 post-frame 再隐藏源端 Hero：
     // Flutter 的 HeroController 在首帧 post-frame 才把飞行体挂进 Overlay；
     // 若在 initState 同步写入 hiddenHeroTag，首帧 fromRoute 因 isCurrent 变化
@@ -994,6 +1100,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     // 表现为点开瞬间源图位置闪出一帧黑洞。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _finishOpening();
       final status = _route?.animation?.status;
       if (status == AnimationStatus.reverse ||
           status == AnimationStatus.dismissed) {
@@ -1037,7 +1144,13 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   /// [HeroVisibilityController.startPopping]。
   void _onRouteAnimationStatus(AnimationStatus status) {
     _syncStatusBarBrightness();
-    if (status == AnimationStatus.completed) _scheduleAdjacentPredecode();
+    if (status == AnimationStatus.completed) {
+      if (_opening.isCompleted) {
+        _scheduleAdjacentPredecode();
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _finishOpening());
+      }
+    }
     if (status != AnimationStatus.reverse) return;
     _cancelPredecode();
     _restoreSystemUIForExit();
@@ -1166,6 +1279,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    // 打开途中关闭、替换路由也必须放行共享图片流的其他消费者。
+    if (!_opening.isCompleted) _opening.complete();
     _desktopIdleTimer?.cancel();
     _passiveOcrTimer?.cancel();
     _observedGestureController?.removeListener(_onActiveGestureChanged);
@@ -1175,7 +1290,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     _useLightStatusBar.dispose();
     _zoomScale.dispose();
     _liveOverlayMode.dispose();
-    _thumbScrollController.dispose();
+    _thumbScrollController?.dispose();
     _naturalSizeNotifier.dispose();
     _isSaving.dispose();
     _isSharing.dispose();
@@ -1191,6 +1306,9 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     HeroVisibilityController.instance.clear();
     _activeHeroPage.dispose();
     _galleryPageController?.dispose();
+    for (final region in _regions.values) {
+      region.dispose();
+    }
     for (final controller in _gestureControllers.values) {
       controller.dispose();
     }
@@ -1242,6 +1360,14 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
   }
 
+  // 缩略图可一次跨越多页，直接落在目标页，避免依次加载途经的原图。
+  void _jumpToGalleryPage(int target) {
+    final controller = _galleryPageController;
+    if (target != currentIndex && controller != null && controller.hasClients) {
+      controller.jumpToPage(target);
+    }
+  }
+
   ImageGestureController? get _activeGestureController =>
       _gestureControllers[_usesMemory ? 0 : currentIndex];
 
@@ -1275,6 +1401,54 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     } else {
       _naturalSizeNotifier.value = size;
     }
+  }
+
+  void _imageReady(int index, ImageInfo info, {String? url}) {
+    final size = Size(info.image.width.toDouble(), info.image.height.toDouble());
+    if (url != null) cacheImageSize(url, size);
+    _imageSizeReady(index, size, url: url);
+  }
+
+  void _imageSizeReady(int index, Size size, {String? url}) {
+    _recordNaturalSize(index, size);
+    if (widget.livePhotos.containsKey(url)) return;
+
+    // 超长截图即使没有被降采样，也要能双击放大到屏幕宽度。
+    final controller = _gestureControllers[index]!;
+    final view = View.of(context);
+    final screen = view.physicalSize;
+    final fit = applyBoxFit(BoxFit.contain, size, screen).destination;
+    final fill = (screen.width / fit.width).clamp(1.0, 32.0);
+    if (fill > controller.config.maxScale) {
+      controller.config = _viewerConfig(controller.config.inPageView, fill);
+    }
+    if (widget._prepared != null ||
+        size.longestSide < _viewerMaxDimension - 1) {
+      return;
+    }
+    final bytes = _memoryImage?.bytes;
+    _regions.putIfAbsent(
+      index,
+      () => _ViewerRegion(
+        controller,
+        size,
+        view.devicePixelRatio,
+        url == null
+            ? () async => bytes
+            : () => BlobImageCache.read(BlobImageCache.originalBucket, url),
+      ),
+    );
+  }
+
+  void _zoomImage(DoubleTapTarget state, int index, {String? url}) {
+    final maxScale = _gestureControllers[index]!.config.maxScale;
+    final large = _regions.containsKey(index) || maxScale > _defaultMaxScale;
+    handleDoubleTapZoom(
+      state,
+      imageUrl: url,
+      imageSize: large ? _pageNaturalSizes[index] : null,
+      maxZoomScale: large ? maxScale : 4,
+    );
   }
 
   void _recordNaturalSize(int pageIndex, Size size) {
@@ -1335,10 +1509,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     final rawDest = details?.rawDestinationRect;
     final currentScale = details?.totalScale ?? 1.0;
     final natural = _pageNaturalSizes[_activePageIndex];
-    if (rawDest == null ||
-        rawDest.isEmpty ||
-        natural == null ||
-        natural.isEmpty) {
+    if (rawDest == null || rawDest.isEmpty || natural == null || natural.isEmpty) {
       controller.zoomTo(currentScale > 1.1 ? 1.0 : 2.0);
       return;
     }
@@ -1347,11 +1518,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final physicalOneToOne = (effW / dpr) / rawDest.width;
     final logicalOneToOne = effW / rawDest.width;
-    final target =
-        (physicalOneToOne > 1.05 ? physicalOneToOne : logicalOneToOne).clamp(
-          1.0,
-          controller.config.maxScale,
-        );
+    final target = (physicalOneToOne > 1.05 ? physicalOneToOne : logicalOneToOne)
+        .clamp(1.0, controller.config.maxScale);
     if ((currentScale - target).abs() < 0.08 || target <= 1.05) {
       _resetZoom();
     } else {
@@ -1387,15 +1555,20 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     }
   }
 
+  static double _thumbnailOffset(num index, double viewport, double maxExtent) =>
+      (_thumbInset + (index + 0.5) * _thumbExtent - viewport / 2)
+          .clamp(0.0, maxExtent);
+
   void _scrollThumbnailTo(int index) {
-    if (!PlatformUtils.isDesktop || !_thumbScrollController.hasClients) return;
-    const itemExtent = 56.0; // 48px 缩略图 + 8px 间距
-    final viewport = _thumbScrollController.position.viewportDimension;
-    final target = (index * itemExtent - (viewport - itemExtent) / 2).clamp(
-      0.0,
-      _thumbScrollController.position.maxScrollExtent,
+    final controller = _thumbScrollController;
+    if (controller == null || !controller.hasClients) return;
+    final position = controller.position;
+    final target = _thumbnailOffset(
+      index,
+      position.viewportDimension,
+      position.maxScrollExtent,
     );
-    _thumbScrollController.animateTo(
+    controller.animateTo(
       target,
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
@@ -1451,12 +1624,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     _desktopActivePointers.add(event.pointer);
     // 原始指针监听不参与按钮的手势竞争；重试点击不能同时触发暗幕退出。
     final retry = _memoryRetryKey.currentContext?.findRenderObject();
-    final onRetry =
-        retry is RenderBox &&
-        retry.hasSize &&
-        (Offset.zero & retry.size).contains(
-          retry.globalToLocal(event.position),
-        );
+    final onRetry = retry is RenderBox && retry.hasSize &&
+        (Offset.zero & retry.size).contains(retry.globalToLocal(event.position));
     if (_desktopActivePointers.length > 1 || onRetry) {
       _desktopBackdropPointer = null;
       _desktopBackdropDownGlobal = null;
@@ -1545,7 +1714,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   }
 
   /// 显示图片长按菜单（不含「查看大图」，因为已在查看页内）
-  void _showContextMenu(BuildContext context, {Offset? position}) {
+  void _showContextMenu(
+    BuildContext context, {
+    Offset? position,
+    Widget? sheetFooter,
+  }) {
     if (_isEditing.value) return;
     ImageContextMenu.show(
       context: context,
@@ -1557,16 +1730,14 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       onEdit: _isEditing.value ? null : _editCurrentImage,
       onRecognize: _recognizeText,
       onTranslate: _translateImage,
+      sheetFooter: sheetFooter,
+      editHint: _currentImageMayBeAnimated
+          ? S.current.imageViewer_editFrameHint
+          : null,
       editLabel: widget.onReply == null
           ? S.current.imageUpload_editImage
           : S.current.imageViewer_editReply,
     );
-  }
-
-  void _hideUI() {
-    if (!_showUI.value) return;
-    _showUI.value = false;
-    _updateSystemUI();
   }
 
   void _updateSystemUI() {
@@ -1604,9 +1775,18 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
+  /// Hero 首帧在 offstage 下测量，动画值会暂时为 1，不能据此提前解码。
+  void _finishOpening() {
+    if (!mounted || _opening.isCompleted || _route?.offstage == true) return;
+    final animation = _route?.animation;
+    if (animation != null && !animation.isCompleted) return;
+    _opening.complete();
+    if (_route?.isCurrent == true) _preloadAdjacentImages();
+  }
+
   /// 预加载相邻图片
   void _preloadAdjacentImages() {
-    if (_usesMemory) return;
+    if (_usesMemory || !_opening.isCompleted) return;
     _scheduleAdjacentPredecode();
     final images = widget.galleryImages;
     if (images == null || images.length <= 1) return;
@@ -1638,7 +1818,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
 
   void _scheduleAdjacentPredecode() {
     _cancelPredecode();
-    if (_usesMemory) return;
+    if (_usesMemory || !_opening.isCompleted) return;
     final images = widget.galleryImages;
     if (_predecodePaused ||
         images == null ||
@@ -1690,28 +1870,31 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     return null;
   }
 
-  Future<Uint8List> _loadToolImage(String? url, CancelToken token) async {
-    final bytes = _usesMemory
-        ? (_memoryImage?.bytes ?? (throw StateError('图片尚未加载')))
-        : await BlobImageCache.fetch(
+  Future<Uint8List> _loadOriginal(String? url, CancelToken token) async {
+    final bytes = await (_usesMemory
+        ? (_memoryImage?.readBytes() ?? (throw StateError('图片尚未加载')))
+        : BlobImageCache.fetch(
             BlobImageCache.originalBucket,
             url!,
             cancellation: token,
-          );
+          ));
     if (token.isCancelled) throw token.cancelError!;
-    return ImageToolBytes.png(bytes);
+    return bytes;
   }
 
-  Future<Uint8List> _loadOcrImage(String? url, CancelToken token) async {
-    final bytes = _usesMemory
-        ? (_memoryImage?.bytes ?? (throw StateError('图片尚未加载')))
-        : await BlobImageCache.fetch(
-            BlobImageCache.originalBucket,
-            url!,
-            cancellation: token,
-          );
-    if (token.isCancelled) throw token.cancelError!;
-    return ImageToolBytes.ocrBytes(bytes);
+  Future<Uint8List> _loadToolImage(String? url, CancelToken token) async =>
+      ImageToolBytes.png(await _loadOriginal(url, token));
+
+  Future<Uint8List> _loadOcrImage(String? url, CancelToken token) async =>
+      ImageToolBytes.ocrBytes(await _loadOriginal(url, token));
+
+  /// 直接选字是可选能力。模型目录或平台服务暂不可用时保留正常的看图交互。
+  Future<bool> _canSelectImageText() async {
+    try {
+      return await isOcrReady(ref);
+    } catch (_) {
+      return false;
+    }
   }
 
   void _schedulePassiveOcrIfNeeded() {
@@ -1740,7 +1923,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
           !_readDirectTextSelect()) {
         return;
       }
-      final ready = await isOcrReady(ref);
+      final ready = await _canSelectImageText();
       if (!mounted ||
           !ready ||
           targetPage != currentIndex ||
@@ -1762,11 +1945,27 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     final targetPage = currentIndex;
     _imageLongPressSelecting = false;
     void openMenu() {
-      if (!mounted || !context.mounted || currentIndex != targetPage) return;
+      if (!mounted ||
+          !context.mounted ||
+          currentIndex != targetPage ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      _imageLongPressSelecting = false;
       if (isMemory) {
         _showBytesContextMenu(context);
       } else {
         _showContextMenu(context);
+      }
+    }
+
+    // 适屏留白不可能命中文字，不必等识字模型和原图就绪。
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      final image = _activeGestureController?.imageRectIn(box);
+      if (image != null && !image.contains(box.globalToLocal(globalPosition))) {
+        openMenu();
+        return;
       }
     }
 
@@ -1785,10 +1984,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       return;
     }
 
-    final ready = await isOcrReady(ref);
+    final ready = await _canSelectImageText();
     if (!mounted ||
         !context.mounted ||
         currentIndex != targetPage ||
+        ModalRoute.of(context)?.isCurrent == false ||
         _liveOverlayMode.value != null) {
       return;
     }
@@ -1966,10 +2166,13 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     _isSaving.value = true;
     try {
       await ImageSaveUtils.saveBytes(
-        image.bytes,
+        await image.readBytes(),
         fileName:
             'fluxdo_${DateTime.now().millisecondsSinceEpoch}.${image.extension}',
       );
+    } catch (e) {
+      debugPrint('[ImageViewerPage] saveMemoryImage error: $e');
+      if (mounted) ToastService.showError(S.current.share_saveFailed);
     } finally {
       if (mounted) _isSaving.value = false;
     }
@@ -2002,10 +2205,12 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     if (image == null || _isSharing.value) return;
     _isSharing.value = true;
     try {
+      final bytes = await image.readBytes();
+      if (!mounted) return;
       final file = await ShareUtils.createOutboxFile(
         'fluxdo_${DateTime.now().millisecondsSinceEpoch}.${image.extension}',
       );
-      await file.writeAsBytes(image.bytes);
+      await file.writeAsBytes(bytes);
       if (!mounted) return;
       await ShareUtils.shareFile(
         XFile(file.path, mimeType: ShareUtils.imageMimeType(image.extension)),
@@ -2019,7 +2224,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   }
 
   /// 内存图片的长按 / 右键菜单（编辑 / 识别文字 / 保存 / 复制 / 分享）
-  void _showBytesContextMenu(BuildContext context, {Offset? position}) {
+  void _showBytesContextMenu(
+    BuildContext context, {
+    Offset? position,
+    Widget? sheetFooter,
+  }) {
     if (_memoryImage == null) return;
 
     if (PlatformUtils.isDesktop && position != null) {
@@ -2105,13 +2314,17 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       context: context,
       contentPadding: EdgeInsets.zero,
       builder: (ctx) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
+        return ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
           children: [
             if (!_isEditing.value)
               ListTile(
                 leading: const Icon(Symbols.edit_rounded),
                 title: Text(S.current.imageUpload_editImage),
+                subtitle: _currentImageMayBeAnimated
+                    ? Text(S.current.imageViewer_editFrameHint)
+                    : null,
                 onTap: () {
                   Navigator.pop(ctx);
                   _editCurrentImage();
@@ -2158,6 +2371,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                   _shareMemoryImage();
                 },
               ),
+            ?sheetFooter,
           ],
         );
       },
@@ -2248,8 +2462,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
               LogicalKeyboardKey.keyC,
               meta: isMac,
               control: !isMac,
-            ): () =>
-                unawaited(_copyActiveContent()),
+            ): () => unawaited(_copyActiveContent()),
           },
           child: Focus(autofocus: true, child: child),
         );
@@ -2332,32 +2545,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                       context,
                       position: details.globalPosition,
                     ),
-                    child: _memoryImage == null
-                        ? (_memoryLoading
-                              ? _buildImageLoadingProgress(context, null)
-                              : _buildMemoryError())
-                        : GestureImageView(
-                            image: ResizeImage(
-                              MemoryImage(_memoryImage!.bytes),
-                              width: _viewerMaxDimension,
-                              height: _viewerMaxDimension,
-                              policy: ResizeImagePolicy.fit,
-                            ),
-                            controller: _obtainGestureController(
-                              0,
-                              inPageView: false,
-                              maxScale: 5.0,
-                              animationMaxScale: 5.5,
-                            ),
-                            fit: BoxFit.contain,
-                            enableSlideOutPage: true,
-                            onDoubleTap: (state) {
-                              _hideUI();
-                              handleDoubleTapZoom(state);
-                            },
-                            failedBuilder: (_, _) => _buildMemoryError(),
-                            progressBuilder: _buildImageLoadingProgress,
-                          ),
+                    child: _buildMemoryContent(enableSlideOutPage: true),
                   ),
                   if (hasExplicitOverlay || hasPassiveOverlay)
                     _buildActiveLiveOverlay(passive: hasPassiveOverlay),
@@ -2417,53 +2605,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                       context,
                       position: details.globalPosition,
                     ),
-                    child: GestureImageView(
-                      image: _clampedViewerProvider(widget.imageUrl!),
-                      contentBuilder:
-                          DiscourseSvgView.isKnownSvg(widget.imageUrl!)
-                          ? (context, _) => _buildSvgFallback(widget.imageUrl!)
-                          : null,
-                      // 即使缩略图 URL 与原图 URL 相同也要传：两者分别走
-                      // content/original bucket，且源页面已经把 content 版本
-                      // 解码进缓存。旧代码按 URL 相等直接丢掉占位，弱网下只剩
-                      // 空黑画布等待 original bucket 下载。
-                      placeholder: _resolvePlaceholderProvider(
-                        widget.imageUrl!,
-                        widget.thumbnailUrl,
-                      ),
-                      controller: _obtainGestureController(
-                        0,
-                        inPageView: false,
-                      ),
-                      fit: BoxFit.contain,
-                      enableSlideOutPage: true,
-                      heroBuilder: widget.heroTag != null
-                          ? (child) => _buildViewerHero(
-                              tag: widget.heroTag!,
-                              thumbUrl: _resolveFlightThumbUrl(
-                                widget.imageUrl!,
-                                widget.thumbnailUrl,
-                              ),
-                              child: child,
-                            )
-                          : null,
-                      onDoubleTap: (state) {
-                        _hideUI();
-                        handleDoubleTapZoom(state, imageUrl: widget.imageUrl);
-                      },
-                      onImageLoaded: (imageInfo) {
-                        // 缓存图片尺寸用于智能缩放
-                        cacheImageSize(
-                          widget.imageUrl!,
-                          Size(
-                            imageInfo.image.width.toDouble(),
-                            imageInfo.image.height.toDouble(),
-                          ),
-                        );
-                      },
-                      decodeFallbackBuilder: (context, _, error) =>
-                          _buildSvgFallback(widget.imageUrl!, error),
-                      progressBuilder: _buildImageLoadingProgress,
+                    child: _buildNetworkImage(
+                      url: widget.imageUrl!,
+                      index: 0,
+                      heroTag: widget.heroTag,
+                      inPageView: false,
                     ),
                   )
                 else
@@ -2504,9 +2650,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                           }
                         });
                         _schedulePassiveOcrIfNeeded();
-                        _bindObservedGestureController(
-                          _gestureControllers[index],
-                        );
                         _activeHeroPage.value = index;
                         // 更新底层页面应该隐藏的图片
                         final newTag = _getHeroTagForIndex(index);
@@ -2525,7 +2668,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                       },
                       itemBuilder: (context, index) {
                         final url = images[index];
-                        final thumbUrl = _getThumbnailForIndex(index);
 
                         // 用 ValueListenableBuilder 监听页码变化
                         // 确保 PageView 缓存的页面在切换时也会重建，移除旧 Hero
@@ -2536,49 +2678,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                                 ? _getHeroTagForIndex(index)
                                 : null;
 
-                            return GestureImageView(
-                              image: _clampedViewerProvider(url),
-                              contentBuilder: DiscourseSvgView.isKnownSvg(url)
-                                  ? (context, _) => _buildSvgFallback(url)
-                                  : null,
-                              placeholder: _resolvePlaceholderProvider(
-                                url,
-                                thumbUrl,
-                              ),
-                              controller: _obtainGestureController(
-                                index,
-                                inPageView: true, // 必须为 true
-                              ),
-                              fit: BoxFit.contain,
-                              enableSlideOutPage: true,
+                            return _buildNetworkImage(
+                              url: url,
+                              index: index,
+                              heroTag: heroTag,
                               inPageView: true,
-                              heroBuilder: heroTag != null
-                                  ? (child) => _buildViewerHero(
-                                      tag: heroTag,
-                                      thumbUrl: _resolveFlightThumbUrl(
-                                        url,
-                                        thumbUrl,
-                                      ),
-                                      child: child,
-                                    )
-                                  : null,
-                              onDoubleTap: (state) {
-                                _hideUI();
-                                handleDoubleTapZoom(state, imageUrl: url);
-                              },
-                              onImageLoaded: (imageInfo) {
-                                // 缓存图片尺寸用于智能缩放
-                                cacheImageSize(
-                                  url,
-                                  Size(
-                                    imageInfo.image.width.toDouble(),
-                                    imageInfo.image.height.toDouble(),
-                                  ),
-                                );
-                              },
-                              decodeFallbackBuilder: (context, _, error) =>
-                                  _buildSvgFallback(url, error),
-                              progressBuilder: _buildImageLoadingProgress,
                             );
                           },
                         );
@@ -2617,14 +2721,9 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
             (isGallery && (widget.heroTags?.isNotEmpty ?? false)));
     final onSave = !_imageToolsAvailable
         ? null
-        : isMemory
-        ? _saveMemoryImage
-        : _saveCurrentImage;
-    final onShare =
-        _imageToolsAvailable && widget.enableShare && ShareUtils.canShareFiles
-        ? isMemory
-              ? _shareMemoryImage
-              : _shareImage
+        : isMemory ? _saveMemoryImage : _saveCurrentImage;
+    final onShare = _imageToolsAvailable && widget.enableShare && ShareUtils.canShareFiles
+        ? isMemory ? _shareMemoryImage : _shareImage
         : null;
 
     return _wrapDesktopShortcuts(
@@ -2786,6 +2885,45 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
   }
 
+  Widget _buildMemoryContent({required bool enableSlideOutPage}) {
+    final image = _memoryImage;
+    if (image == null) {
+      return _memoryLoading
+          ? _buildImageLoadingProgress(context, null)
+          : _buildMemoryError();
+    }
+    final controller = _obtainGestureController(0, inPageView: false);
+    final bytes = image.bytes;
+    if (image.size case final size?) _imageSizeReady(0, size);
+    final content = GestureImageView(
+      image: bytes == null
+          ? null
+          : ResizeImage(
+              MemoryImage(bytes),
+              width: _viewerMaxDimension,
+              height: _viewerMaxDimension,
+              policy: ResizeImagePolicy.fit,
+            ),
+      contentBuilder: bytes != null
+          ? null
+          : (_, controller) => RawGestureImage(
+              controller: controller,
+              image: image.decoded,
+              picture: image.vector,
+              fit: BoxFit.contain,
+            ),
+      controller: controller,
+      enableSlideOutPage: enableSlideOutPage,
+      onDoubleTap: (state) => _zoomImage(state, 0),
+      onImageLoaded: (info) => _imageReady(0, info),
+      failedBuilder: (_, _) => _buildMemoryError(),
+      progressBuilder: _buildImageLoadingProgress,
+    );
+    return enableSlideOutPage
+        ? content
+        : RotatedBox(quarterTurns: _rotationForPage(0), child: content);
+  }
+
   Widget _buildDesktopCanvas(
     BuildContext context, {
     required bool isMemory,
@@ -2800,36 +2938,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
         behavior: HitTestBehavior.translucent,
         onSecondaryTapUp: (details) =>
             _showBytesContextMenu(context, position: details.globalPosition),
-        child: _memoryImage == null
-            ? (_memoryLoading
-                  ? _buildImageLoadingProgress(context, null)
-                  : _buildMemoryError())
-            : RotatedBox(
-                quarterTurns: _rotationForPage(0),
-                child: GestureImageView(
-                  image: ResizeImage(
-                    MemoryImage(_memoryImage!.bytes),
-                    width: _viewerMaxDimension,
-                    height: _viewerMaxDimension,
-                    policy: ResizeImagePolicy.fit,
-                  ),
-                  controller: _obtainGestureController(0, inPageView: false),
-                  fit: BoxFit.contain,
-                  enableSlideOutPage: false,
-                  onDoubleTap: (state) => handleDoubleTapZoom(state),
-                  failedBuilder: (_, _) => _buildMemoryError(),
-                  progressBuilder: _buildImageLoadingProgress,
-                  onImageLoaded: (imageInfo) {
-                    _recordNaturalSize(
-                      0,
-                      Size(
-                        imageInfo.image.width.toDouble(),
-                        imageInfo.image.height.toDouble(),
-                      ),
-                    );
-                  },
-                ),
-              ),
+        child: _buildMemoryContent(enableSlideOutPage: false),
       );
     } else if (!isGallery) {
       final url = widget.imageUrl!;
@@ -2840,34 +2949,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
             _showContextMenu(context, position: details.globalPosition),
         child: RotatedBox(
           quarterTurns: turns,
-          child: GestureImageView(
-            image: _clampedViewerProvider(url),
-            contentBuilder: DiscourseSvgView.isKnownSvg(url)
-                ? (context, _) => _buildSvgFallback(url)
-                : null,
-            placeholder: _resolvePlaceholderProvider(url, widget.thumbnailUrl),
-            controller: _obtainGestureController(0, inPageView: false),
-            fit: BoxFit.contain,
-            enableSlideOutPage: false,
-            heroBuilder: widget.heroTag != null && turns == 0
-                ? (child) => _buildViewerHero(
-                    tag: widget.heroTag!,
-                    thumbUrl: _resolveFlightThumbUrl(url, widget.thumbnailUrl),
-                    child: child,
-                  )
-                : null,
-            onDoubleTap: (state) => handleDoubleTapZoom(state, imageUrl: url),
-            onImageLoaded: (imageInfo) {
-              final size = Size(
-                imageInfo.image.width.toDouble(),
-                imageInfo.image.height.toDouble(),
-              );
-              cacheImageSize(url, size);
-              _recordNaturalSize(0, size);
-            },
-            decodeFallbackBuilder: (context, _, error) =>
-                _buildSvgFallback(url, error),
-            progressBuilder: _buildImageLoadingProgress,
+          child: _buildNetworkImage(
+            url: url,
+            index: 0,
+            heroTag: turns == 0 ? widget.heroTag : null,
+            inPageView: false,
           ),
         ),
       );
@@ -2911,7 +2997,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
           },
           itemBuilder: (context, index) {
             final url = images[index];
-            final thumbUrl = _getThumbnailForIndex(index);
             return ValueListenableBuilder<int>(
               valueListenable: _activeHeroPage,
               builder: (context, activePage, _) {
@@ -2921,39 +3006,11 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                     : null;
                 return RotatedBox(
                   quarterTurns: turns,
-                  child: GestureImageView(
-                    image: _clampedViewerProvider(url),
-                    contentBuilder: DiscourseSvgView.isKnownSvg(url)
-                        ? (context, _) => _buildSvgFallback(url)
-                        : null,
-                    placeholder: _resolvePlaceholderProvider(url, thumbUrl),
-                    controller: _obtainGestureController(
-                      index,
-                      inPageView: true,
-                    ),
-                    fit: BoxFit.contain,
-                    enableSlideOutPage: false,
+                  child: _buildNetworkImage(
+                    url: url,
+                    index: index,
+                    heroTag: heroTag,
                     inPageView: true,
-                    heroBuilder: heroTag != null
-                        ? (child) => _buildViewerHero(
-                            tag: heroTag,
-                            thumbUrl: _resolveFlightThumbUrl(url, thumbUrl),
-                            child: child,
-                          )
-                        : null,
-                    onDoubleTap: (state) =>
-                        handleDoubleTapZoom(state, imageUrl: url),
-                    onImageLoaded: (imageInfo) {
-                      final size = Size(
-                        imageInfo.image.width.toDouble(),
-                        imageInfo.image.height.toDouble(),
-                      );
-                      cacheImageSize(url, size);
-                      _recordNaturalSize(index, size);
-                    },
-                    decodeFallbackBuilder: (context, _, error) =>
-                        _buildSvgFallback(url, error),
-                    progressBuilder: _buildImageLoadingProgress,
                   ),
                 );
               },
@@ -3017,7 +3074,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (pageCount > 1) _buildDesktopThumbnailStrip(context, images),
+                if (pageCount > 1)
+                  _buildDesktopThumbnailStrip(context, images),
                 SizedBox(
                   height: 48,
                   width: double.infinity,
@@ -3032,9 +3090,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                             context,
                             icon: Symbols.content_copy_rounded,
                             tooltip: l10n.image_copyImage,
-                            onTap: _imageToolsAvailable
-                                ? () => unawaited(_copyActiveContent())
-                                : null,
+                            onTap: _imageToolsAvailable ? () => unawaited(_copyActiveContent()) : null,
                           ),
                           _desktopBarButton(
                             context,
@@ -3043,9 +3099,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                             tooltip: widget.onReply == null
                                 ? l10n.imageUpload_editImage
                                 : l10n.imageViewer_editReply,
-                            onTap: _imageToolsAvailable
-                                ? _editCurrentImage
-                                : null,
+                            onTap: _imageToolsAvailable ? _editCurrentImage : null,
                           ),
                           _desktopBarButton(
                             context,
@@ -3059,9 +3113,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                             icon: Symbols.translate_rounded,
                             active: mode == ImageLiveOverlayMode.translate,
                             tooltip: l10n.imageViewer_translateImage,
-                            onTap: _imageToolsAvailable
-                                ? _translateImage
-                                : null,
+                            onTap: _imageToolsAvailable ? _translateImage : null,
                           ),
                           _desktopBarDivider(),
                           _desktopBarButton(
@@ -3095,8 +3147,9 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                           _desktopBarButton(
                             context,
                             icon: Symbols.more_vert_rounded,
-                            tooltip: MaterialLocalizations.of(context)
-                                .moreButtonTooltip,
+                            tooltip: MaterialLocalizations.of(
+                              context,
+                            ).moreButtonTooltip,
                             onTap: _imageToolsAvailable ? _showTools : null,
                           ),
                           _desktopBarDivider(),
@@ -3147,14 +3200,44 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
   }
 
+  Widget _buildThumbnail(
+    int i,
+    bool selected,
+    double size,
+    VoidCallback onTap,
+  ) {
+    final thumb = _getThumbnailForIndex(i);
+    final url = widget.galleryImages![i];
+    // 没有独立缩略图时复用原图缓存，限制预览解码大小。
+    var provider = _sourceThumbnail(i) ?? ImageDecodeSpecMemo.peek(thumb ?? url);
+    if (provider == null && !PlatformUtils.isDesktop) {
+      final extent = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
+      provider = resizeContentImage(
+        thumb == null || thumb == url
+            ? discourseImageProvider(url, bucket: BlobImageCache.originalBucket)
+            : _thumbnailProvider(thumb),
+        width: extent,
+        height: extent,
+      );
+    }
+    return _ViewerThumbTile(
+      svgUrl: DiscourseSvgView.isKnownSvg(url) ? url : null,
+      provider: provider ?? _thumbnailProvider(thumb ?? url),
+      selected: selected,
+      size: size,
+      borderRadius: context.shapes.borderRadius(8),
+      onTap: onTap,
+    );
+  }
+
   Widget _buildDesktopThumbnailStrip(
     BuildContext context,
     List<String> images,
   ) {
-    final radius = context.shapes.borderRadius(8);
     final materialL10n = MaterialLocalizations.of(context);
     final hasPrev = currentIndex > 0;
     final hasNext = currentIndex < images.length - 1;
+    final stripWidth = images.length * _thumbExtent + 2 * _thumbInset;
     return Container(
       height: 60,
       width: double.infinity,
@@ -3177,31 +3260,40 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
             ),
             const SizedBox(width: 4),
             Flexible(
-              child: SingleChildScrollView(
-                controller: _thumbScrollController,
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < images.length; i++)
-                      Padding(
-                        padding: EdgeInsets.only(
-                          right: i == images.length - 1 ? 0 : 8,
-                        ),
-                        child: _DesktopThumbTile(
-                          svgUrl: DiscourseSvgView.isKnownSvg(images[i])
-                              ? images[i]
-                              : null,
-                          provider: _thumbnailProvider(
-                            _getThumbnailForIndex(i) ?? images[i],
-                          ),
-                          selected: i == currentIndex,
-                          borderRadius: radius,
-                          onTap: () => _goToPage(i),
+              // 小画廊仍居中，大画廊只构建视口附近的图片。首次布局直接定位
+              // 到点击项，避免先加载开头一批缩略图再滚到当前页。
+              child: SizedBox(
+                width: stripWidth,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final width = constraints.maxWidth;
+                    _thumbScrollController ??= ScrollController(
+                      initialScrollOffset: _thumbnailOffset(
+                        currentIndex,
+                        width,
+                        stripWidth - width,
+                      ),
+                    );
+                    return ListView.builder(
+                      controller: _thumbScrollController,
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: _thumbInset,
+                        vertical: 6,
+                      ),
+                      itemExtent: _thumbExtent,
+                      itemCount: images.length,
+                      itemBuilder: (context, i) => Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: _buildThumbnail(
+                          i,
+                          i == currentIndex,
+                          _thumbSize,
+                          () => _goToPage(i),
                         ),
                       ),
-                  ],
+                    );
+                  },
                 ),
               ),
             ),
@@ -3287,8 +3379,9 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     return tooltip != null ? Tooltip(message: tooltip, child: button) : button;
   }
 
-  LivePhotoSource? get _currentLivePhoto =>
-      !_usesMemory ? widget.livePhotos[_currentImageUrl] : null;
+  LivePhotoSource? get _currentLivePhoto => !_usesMemory
+      ? widget.livePhotos[_currentImageUrl]
+      : null;
 
   Widget _buildLivePhotoOverlay() {
     final padding = MediaQuery.paddingOf(context);
@@ -3306,7 +3399,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
         dismissOffset: _dismissOffset,
         dismissOpacity: (offset) =>
             _dismissOpacity(offset, MediaQuery.sizeOf(context)),
-        zoomScale: desktop ? null : _zoomScale,
         chromeVisible: desktop ? _alwaysShowChrome : _showUI,
         quarterTurns: _rotationForPage(_activePageIndex),
         enabled: !editing && _liveOverlayMode.value == null,
@@ -3331,7 +3423,6 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       sourceKey: sourceKey,
       mode: mode,
       passive: passive,
-      keepDockVisibleWhenZoomed: isDesktop,
       loadImage: (token) => _loadOcrImage(url, token),
       gestureController: _gestureControllers[pageIdx],
       viewportChanges: _galleryPageController,
@@ -3352,21 +3443,24 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       );
 
   Widget _buildHeroControls(bool inFlight) {
-    // 页面内的 Overlay 已经随路由淡入淡出。飞行时前景挂到 Navigator 的
-    // Overlay，使用跨帧持有的独立工具栏曲线：打开后半程淡入、关闭前期先退场，
-    // 既避免与底页顶/底栏叠影，又保持首帧渐变连续与中途换向无跳变。
+    // 页面内的工具栏随路由淡入淡出。飞行时前景挂到 Navigator 的 Overlay，
+    // 继续用路由持有的工具栏曲线，保证中途换向时透明度连续。
     final controls = Material(
       type: MaterialType.transparency,
       child: _buildControls(),
     );
     final route = _route;
     if (!inFlight || route == null) return controls;
-    final fade = context.findAncestorStateOfType<_RouteFadeState>();
+    final opacity =
+        context.findAncestorStateOfType<_RouteFadeState>()?._chromeOpacity ??
+        kAlwaysCompleteAnimation;
     return RouteInputGate(
       route: route,
       child: FadeTransition(
-        opacity: fade?._chromeOpacity ?? kAlwaysCompleteAnimation,
-        child: controls,
+        opacity: opacity,
+        child: isBlurTransitionEnabled(context)
+            ? _ViewerGlassScope.duringFade(opacity, controls)
+            : controls,
       ),
     );
   }
@@ -3419,9 +3513,8 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
         : l10n.share_saveToGallery;
     final padding = MediaQuery.paddingOf(context);
     final pageSize = MediaQuery.sizeOf(context);
-    final isZoomed = _zoomScale.value > 1.02;
     final overlayActive = _liveOverlayMode.value != null;
-    final chromeVisible = _showUI.value && !isZoomed;
+    final chromeVisible = _showUI.value;
     final showDesktopZoom = PlatformUtils.isDesktop && pageSize.width >= 560;
 
     final statusBarScrimHeight = padding.top + 32;
@@ -3441,8 +3534,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
       child: Stack(
         children: [
           // 0. 移动端状态栏轻量保护渐隐：仅覆盖状态栏及下方 32px 平滑过渡，
-          // 防止浅色/白底图片让白色状态栏文字融进背景看不清；沉浸隐藏系统栏时一同淡出，
-          // 仅双指缩放但未隐藏系统栏时保持托底。
+          // 防止白色状态栏文字融进浅色图片，进入沉浸模式时随工具栏淡出。
           if (!PlatformUtils.isDesktop && padding.top > 0)
             Positioned(
               top: 0,
@@ -3451,7 +3543,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
               height: statusBarScrimHeight,
               child: IgnorePointer(
                 child: AnimatedOpacity(
-                  opacity: _showUI.value ? 1 : 0,
+                  opacity: chromeVisible ? 1 : 0,
                   duration: const Duration(milliseconds: 180),
                   child: DecoratedBox(
                     key: const Key('image_viewer_status_bar_scrim'),
@@ -3471,7 +3563,9 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                 ),
               ),
             ),
+          // 横竖屏切换时状态栏渐变可能增删，保留同一份工具栏和展开的缩略图。
           Positioned.fill(
+            key: const ValueKey('viewer-chrome'),
             child: IgnorePointer(
               ignoring: !chromeVisible,
               child: AnimatedOpacity(
@@ -3479,256 +3573,231 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
                 duration: const Duration(milliseconds: 180),
                 child: Stack(
                   children: [
-                    // 1. 极简顶栏：多图居中玻璃页码 + 右上角单个轻量关闭按钮。
+            // 识字和翻译会替换底栏，仍保留整张图片的操作入口。
+            Positioned(
+              top: padding.top + 10,
+              left: padding.left + 16,
+              right: padding.right + 16,
+              child: Stack(
+                alignment: Alignment.topCenter,
+                children: [
+                  if (pageCount > 1)
+                    _GalleryCounter(
+                      index: currentIndex,
+                      count: pageCount,
+                      chromeVisible: chromeVisible,
+                      onJump: _jumpToGalleryPage,
+                      thumbnailBuilder: _buildThumbnail,
+                    ),
+                  if (overlayActive)
                     Positioned(
-                      top: padding.top + 10,
-                      left: padding.left + 16,
-                      right: padding.right + 16,
-                      height: kMinInteractiveDimension,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          if (pageCount > 1)
-                            IgnorePointer(
-                              child: _ViewerGlassPill(
-                                radius: 20,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 6,
-                                  ),
-                                  child: Text(
-                                    '${currentIndex + 1} / $pageCount',
-                                    maxLines: 1,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: MouseRegion(
-                              onEnter: (_) => _setPointerOnChrome(true),
-                              onExit: (_) => _setPointerOnChrome(false),
-                              child: _ViewerGlassCircleButton(
-                                icon: Symbols.close_rounded,
-                                tooltip: l10n.common_close,
-                                onTap: _handleEscapeAction,
-                              ),
-                            ),
-                          ),
-                        ],
+                      right: kMinInteractiveDimension,
+                      child: _ViewerGlassCircleButton(
+                        icon: Symbols.more_vert_rounded,
+                        tooltip: MaterialLocalizations.of(context)
+                            .moreButtonTooltip,
+                        onTap: _showTools,
                       ),
                     ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: MouseRegion(
+                      onEnter: (_) => _setPointerOnChrome(true),
+                      onExit: (_) => _setPointerOnChrome(false),
+                      child: _ViewerGlassCircleButton(
+                        icon: Symbols.close_rounded,
+                        tooltip: l10n.common_close,
+                        onTap: _handleEscapeAction,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
 
-                    // 2. PC 端多图左右悬浮毛玻璃切图按钮
-                    if (PlatformUtils.isDesktop &&
-                        pageCount > 1 &&
-                        !overlayActive) ...[
-                      if (currentIndex > 0)
-                        Positioned(
-                          left: padding.left + 16,
-                          top: 0,
-                          bottom: 0,
-                          child: Center(
-                            child: MouseRegion(
-                              onEnter: (_) => _setPointerOnChrome(true),
-                              onExit: (_) => _setPointerOnChrome(false),
-                              child: _ViewerGlassCircleButton(
-                                icon: Symbols.chevron_left_rounded,
-                                size: 44,
-                                iconSize: 26,
-                                onTap: () => _goToPage(currentIndex - 1),
-                              ),
+            // 2. PC 端多图左右悬浮毛玻璃切图按钮
+            if (PlatformUtils.isDesktop && pageCount > 1 && !overlayActive) ...[
+              if (currentIndex > 0)
+                Positioned(
+                  left: padding.left + 16,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: MouseRegion(
+                      onEnter: (_) => _setPointerOnChrome(true),
+                      onExit: (_) => _setPointerOnChrome(false),
+                      child: _ViewerGlassCircleButton(
+                        icon: Symbols.chevron_left_rounded,
+                        size: 44,
+                        iconSize: 26,
+                        onTap: () => _goToPage(currentIndex - 1),
+                      ),
+                    ),
+                  ),
+                ),
+              if (currentIndex < pageCount - 1)
+                Positioned(
+                  right: padding.right + 16,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: MouseRegion(
+                      onEnter: (_) => _setPointerOnChrome(true),
+                      onExit: (_) => _setPointerOnChrome(false),
+                      child: _ViewerGlassCircleButton(
+                        icon: Symbols.chevron_right_rounded,
+                        size: 44,
+                        iconSize: 26,
+                        onTap: () => _goToPage(currentIndex + 1),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+
+            // 3. 统一底部毛玻璃操作坞（覆盖模式激活时交由 ImageLiveOverlay 在同位置承接，绝不双层叠压）
+            if (!overlayActive)
+              Positioned(
+                left: padding.left + 16,
+                right: padding.right + 16,
+                bottom: padding.bottom + 16,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (filename != null && filename.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: IgnorePointer(
+                          child: Text(
+                            filename,
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.88),
+                              fontSize: 12.5,
+                              shadows: [
+                                Shadow(
+                                  color: Colors.black.withValues(alpha: 0.7),
+                                  blurRadius: 6,
+                                ),
+                              ],
                             ),
                           ),
-                        ),
-                      if (currentIndex < pageCount - 1)
-                        Positioned(
-                          right: padding.right + 16,
-                          top: 0,
-                          bottom: 0,
-                          child: Center(
-                            child: MouseRegion(
-                              onEnter: (_) => _setPointerOnChrome(true),
-                              onExit: (_) => _setPointerOnChrome(false),
-                              child: _ViewerGlassCircleButton(
-                                icon: Symbols.chevron_right_rounded,
-                                size: 44,
-                                iconSize: 26,
-                                onTap: () => _goToPage(currentIndex + 1),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-
-                    // 3. 统一底部毛玻璃操作坞（覆盖模式激活时交由 ImageLiveOverlay 在同位置承接，绝不双层叠压）
-                    if (!overlayActive)
-                      Positioned(
-                        left: padding.left + 16,
-                        right: padding.right + 16,
-                        bottom: padding.bottom + 16,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (filename != null && filename.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: IgnorePointer(
-                                  child: Text(
-                                    filename,
-                                    textAlign: TextAlign.center,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: Colors.white.withValues(
-                                        alpha: 0.88,
-                                      ),
-                                      fontSize: 12.5,
-                                      shadows: [
-                                        Shadow(
-                                          color: Colors.black.withValues(
-                                            alpha: 0.7,
-                                          ),
-                                          blurRadius: 6,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            MouseRegion(
-                              onEnter: (_) => _setPointerOnChrome(true),
-                              onExit: (_) => _setPointerOnChrome(false),
-                              child: _ViewerGlassPill(
-                                radius: 24,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 3,
-                                  ),
-                                  child: ScrollConfiguration(
-                                    behavior: ScrollConfiguration.of(context)
-                                        .copyWith(scrollbars: false),
-                                    child: SingleChildScrollView(
-                                      scrollDirection: Axis.horizontal,
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          _dockButton(
-                                            Symbols.edit_rounded,
-                                            _imageToolsAvailable
-                                                ? _editCurrentImage
-                                                : null,
-                                            busy: _isEditing.value,
-                                            tooltip: widget.onReply == null
-                                                ? l10n.imageUpload_editImage
-                                                : l10n.imageViewer_editReply,
-                                          ),
-                                          _dockButton(
-                                            Symbols.document_scanner_rounded,
-                                            _imageToolsAvailable
-                                                ? _recognizeText
-                                                : null,
-                                            tooltip:
-                                                l10n.imageViewer_recognizeText,
-                                          ),
-                                          _dockButton(
-                                            Symbols.translate_rounded,
-                                            _imageToolsAvailable
-                                                ? _translateImage
-                                                : null,
-                                            tooltip:
-                                                l10n.imageViewer_translateImage,
-                                          ),
-                                          if (onShare != null)
-                                            _dockButton(
-                                              Symbols.share_rounded,
-                                              onShare,
-                                              busy: _isSharing.value,
-                                              tooltip: l10n.common_shareImage,
-                                            ),
-                                          _dockButton(
-                                            Symbols.save_alt_rounded,
-                                            onSave,
-                                            busy: _isSaving.value,
-                                            tooltip: saveTooltip,
-                                          ),
-                                          _dockButton(
-                                            Symbols.more_vert_rounded,
-                                            _imageToolsAvailable
-                                                ? _showTools
-                                                : null,
-                                            tooltip: MaterialLocalizations.of(
-                                              context,
-                                            ).moreButtonTooltip,
-                                          ),
-                                          if (showDesktopZoom) ...[
-                                            Container(
-                                              width: 1,
-                                              height: 18,
-                                              margin:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 4,
-                                                  ),
-                                              color: Colors.white.withValues(
-                                                alpha: 0.18,
-                                              ),
-                                            ),
-                                            _dockButton(
-                                              Symbols.remove_rounded,
-                                              () => _stepZoom(-0.5),
-                                              iconSize: 18,
-                                            ),
-                                            InkWell(
-                                              onTap: _resetZoom,
-                                              borderRadius: context.shapes
-                                                  .borderRadius(12),
-                                              child: Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 6,
-                                                      vertical: 8,
-                                                    ),
-                                                child: Text(
-                                                  '${(_zoomScale.value * 100).round()}%',
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w600,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                            _dockButton(
-                                              Symbols.add_rounded,
-                                              () => _stepZoom(0.5),
-                                              iconSize: 18,
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
                         ),
                       ),
+                    MouseRegion(
+                      onEnter: (_) => _setPointerOnChrome(true),
+                      onExit: (_) => _setPointerOnChrome(false),
+                      child: _ViewerGlassPill(
+                        radius: 24,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
+                          ),
+                          child: ScrollConfiguration(
+                            behavior: ScrollConfiguration.of(context)
+                                .copyWith(scrollbars: false),
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _dockButton(
+                                    Symbols.edit_rounded,
+                                    _imageToolsAvailable ? _editCurrentImage : null,
+                                    busy: _isEditing.value,
+                                    tooltip: widget.onReply == null
+                                        ? l10n.imageUpload_editImage
+                                        : l10n.imageViewer_editReply,
+                                  ),
+                                  _dockButton(
+                                    Symbols.document_scanner_rounded,
+                                    _imageToolsAvailable ? _recognizeText : null,
+                                    tooltip: l10n.imageViewer_recognizeText,
+                                  ),
+                                  _dockButton(
+                                    Symbols.translate_rounded,
+                                    _imageToolsAvailable ? _translateImage : null,
+                                    tooltip: l10n.imageViewer_translateImage,
+                                  ),
+                                  if (onShare != null)
+                                    _dockButton(
+                                      Symbols.share_rounded,
+                                      onShare,
+                                      busy: _isSharing.value,
+                                      tooltip: l10n.common_shareImage,
+                                    ),
+                                  _dockButton(
+                                    Symbols.save_alt_rounded,
+                                    onSave,
+                                    busy: _isSaving.value,
+                                    tooltip: saveTooltip,
+                                  ),
+                                  _dockButton(
+                                    Symbols.more_vert_rounded,
+                                    _imageToolsAvailable ? _showTools : null,
+                                    tooltip: MaterialLocalizations.of(
+                                      context,
+                                    ).moreButtonTooltip,
+                                  ),
+                                  if (showDesktopZoom) ...[
+                                    Container(
+                                      width: 1,
+                                      height: 18,
+                                      margin: const EdgeInsets.symmetric(
+                                        horizontal: 4,
+                                      ),
+                                      color: Colors.white.withValues(alpha: 0.18),
+                                    ),
+                                    _dockButton(
+                                      Symbols.remove_rounded,
+                                      () => _stepZoom(-0.5),
+                                      iconSize: 18,
+                                    ),
+                                    InkWell(
+                                      onTap: _resetZoom,
+                                      borderRadius: context.shapes.borderRadius(12),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 8,
+                                        ),
+                                        child: Text(
+                                          '${(_zoomScale.value * 100).round()}%',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    _dockButton(
+                                      Symbols.add_rounded,
+                                      () => _stepZoom(0.5),
+                                      iconSize: 18,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
-    );
+    ],
+  ),
+);
   }
 
   Widget _dockButton(
@@ -3764,6 +3833,17 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
   }
 
   void _showTools() {
+    final setting =
+        _hasPreferencesProvider() ? _directTextSelectSetting() : null;
+    if (!PlatformUtils.isDesktop) {
+      // 满屏文字也能直接使用完整图片菜单，不需要临时关闭划词。
+      if (_usesMemory) {
+        _showBytesContextMenu(context, sheetFooter: setting);
+      } else {
+        _showContextMenu(context, sheetFooter: setting);
+      }
+      return;
+    }
     AppBottomSheet.show<void>(
       context: context,
       contentPadding: EdgeInsets.zero,
@@ -3802,33 +3882,38 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
               _translateImage();
             },
           ),
-          if (_hasPreferencesProvider()) ...[
-            const Divider(height: 1),
-            Consumer(
-              builder: (ctx, ref, _) {
-                final enabled = ref.watch(
-                  preferencesProvider.select((p) => p.imageDirectTextSelect),
-                );
-                return M3eSwitchListTile(
-                  secondary: const Icon(Symbols.text_fields_rounded),
-                  title: Text(S.current.imageViewer_directTextSelect),
-                  subtitle: Text(
-                    PlatformUtils.isDesktop
-                        ? S.current.imageViewer_directTextSelectDescDesktop
-                        : S.current.imageViewer_directTextSelectDescMobile,
-                  ),
-                  value: enabled,
-                  onChanged: (v) => ref
-                      .read(preferencesProvider.notifier)
-                      .setImageDirectTextSelect(v),
-                );
-              },
-            ),
-          ],
+          ?setting,
         ],
       ),
     );
   }
+
+  Widget _directTextSelectSetting() => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      const Divider(height: 1),
+      Consumer(
+        builder: (ctx, ref, _) {
+          final enabled = ref.watch(
+            preferencesProvider.select((p) => p.imageDirectTextSelect),
+          );
+          return M3eSwitchListTile(
+            secondary: const Icon(Symbols.text_fields_rounded),
+            title: Text(S.current.imageViewer_directTextSelect),
+            subtitle: Text(
+              PlatformUtils.isDesktop
+                  ? S.current.imageViewer_directTextSelectDescDesktop
+                  : S.current.imageViewer_directTextSelectDescMobile,
+            ),
+            value: enabled,
+            onChanged: (v) => ref
+                .read(preferencesProvider.notifier)
+                .setImageDirectTextSelect(v),
+          );
+        },
+      ),
+    ],
+  );
 
   /// 原图下载进度：服务端给出 Content-Length 时显示确定进度，否则显示
   /// 不定态。M3eCircularProgress 内部读取全局 M3E 开关，开启时为波浪环，
@@ -3889,6 +3974,7 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
             initialBytes: error is SvgImageResponse ? error.bytes : null,
             alignment: Alignment.center,
             autoPlayAnimated: imageUrl == _currentImageUrl,
+            highResolution: true,
           ),
         ),
       );
@@ -3982,6 +4068,7 @@ class _ImageDecodeFallbackState extends State<_ImageDecodeFallback> {
           initialBytes: _svgBytes,
           alignment: Alignment.center,
           autoPlayAnimated: true,
+          highResolution: true,
         ),
       );
     }
@@ -4030,43 +4117,101 @@ class _BytesMenuRow extends StatelessWidget {
   }
 }
 
+class _ViewerGlassScope extends InheritedWidget {
+  _ViewerGlassScope({required this.isolated, required Widget child})
+    : super(
+        child: GlassCaptureHost(enabled: isolated, isolated: true, child: child),
+      );
+
+  final bool isolated;
+
+  // 整组淡入时，背景滤镜只能读到组内的阴影和渐变。复用这块采样，
+  // 不追随正在缩放的图片重放底页。与 FadeTransition 按相同方式取整，
+  // 在组恢复不透明的同一帧切回照片上的实时背景滤镜。
+  static Widget duringFade(Animation<double> opacity, Widget controls) {
+    final local = _ViewerGlassScope(isolated: true, child: controls);
+    final live = _ViewerGlassScope(isolated: false, child: controls);
+    return AnimatedBuilder(
+      animation: opacity,
+      builder: (_, _) =>
+          Color.getAlphaFromOpacity(opacity.value) < 255 ? local : live,
+    );
+  }
+
+  @override
+  bool updateShouldNotify(_ViewerGlassScope oldWidget) =>
+      isolated != oldWidget.isolated;
+}
+
 /// 查看器专用的深色通透毛玻璃胶囊：在纯白底和纯黑边上都具备柔和边缘光与层次感。
 class _ViewerGlassPill extends StatelessWidget {
-  const _ViewerGlassPill({required this.child, this.radius = 24});
+  const _ViewerGlassPill({required this.child, this.radius = 24, this.reveal});
 
   final Widget child;
   final double radius;
+  final Animation<double>? reveal;
+
+  static const _sigma = 18.0;
+  static final _blur = ui.ImageFilter.blur(sigmaX: _sigma, sigmaY: _sigma);
 
   @override
   Widget build(BuildContext context) {
     final borderRadius = context.shapes.borderRadius(radius);
-    return DecoratedBox(
+    final scope = context.dependOnInheritedWidgetOfExactType<_ViewerGlassScope>();
+    final isolated = scope?.isolated ?? false;
+    final shadow = ShapeDecoration(
+      shape: RoundedSuperellipseBorder(borderRadius: borderRadius),
+      shadows: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: 0.28),
+          blurRadius: 16,
+          offset: const Offset(0, 4),
+        ),
+      ],
+    );
+    final surface = DecoratedBox(
       decoration: ShapeDecoration(
-        shape: RoundedSuperellipseBorder(borderRadius: borderRadius),
-        shadows: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.28),
-            blurRadius: 16,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: ClipRSuperellipse(
-        borderRadius: borderRadius,
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: DecoratedBox(
-            decoration: ShapeDecoration(
-              color: const Color(0xFF26282E).withValues(alpha: 0.72),
-              shape: RoundedSuperellipseBorder(
-                borderRadius: borderRadius,
-                side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
-              ),
-            ),
-            child: Material(type: MaterialType.transparency, child: child),
-          ),
+        color: const Color(0xFF26282E).withValues(alpha: 0.72),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: borderRadius,
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
         ),
       ),
+      child: Material(type: MaterialType.transparency, child: child),
+    );
+    // 缩略图面板只淡入阴影和前景。把滤镜一起包进透明层，会在完全不透明
+    // 的一帧突然从层内采样切回大图，浅色图片上的玻璃底色会闪一下。
+    final opacity = reveal;
+    final glass = ClipRSuperellipse(
+      borderRadius: borderRadius,
+      child: BackdropFilter(
+        enabled: !isolated,
+        filter: _blur,
+        child: Stack(
+          fit: StackFit.passthrough,
+          children: [
+            if (isolated)
+              const Positioned.fill(child: GlassBackdrop(blurSigma: _sigma)),
+            if (opacity == null)
+              surface
+            else
+              FadeTransition(opacity: opacity, child: surface),
+          ],
+        ),
+      ),
+    );
+    if (opacity == null) return DecoratedBox(decoration: shadow, child: glass);
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Positioned.fill(
+          child: FadeTransition(
+            opacity: opacity,
+            child: DecoratedBox(decoration: shadow),
+          ),
+        ),
+        glass,
+      ],
     );
   }
 }
@@ -4090,9 +4235,7 @@ class _ViewerGlassCircleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pill = SizedBox.square(
-      dimension: size < kMinInteractiveDimension
-          ? kMinInteractiveDimension
-          : size,
+      dimension: size < kMinInteractiveDimension ? kMinInteractiveDimension : size,
       child: Stack(
         alignment: Alignment.center,
         children: [
@@ -4116,10 +4259,11 @@ class _ViewerGlassCircleButton extends StatelessWidget {
   }
 }
 
-/// 桌面端多图底部缩略图项：选中时白框高亮，非选中微淡，悬停平滑提亮。
-class _DesktopThumbTile extends StatefulWidget {
-  const _DesktopThumbTile({
+/// 画廊缩略图项：选中时白框高亮，非选中微淡，悬停平滑提亮。
+class _ViewerThumbTile extends StatefulWidget {
+  const _ViewerThumbTile({
     required this.provider,
+    required this.size,
     required this.selected,
     required this.borderRadius,
     required this.onTap,
@@ -4127,16 +4271,17 @@ class _DesktopThumbTile extends StatefulWidget {
   });
 
   final ImageProvider provider;
+  final double size;
   final String? svgUrl;
   final bool selected;
   final BorderRadius borderRadius;
   final VoidCallback onTap;
 
   @override
-  State<_DesktopThumbTile> createState() => _DesktopThumbTileState();
+  State<_ViewerThumbTile> createState() => _ViewerThumbTileState();
 }
 
-class _DesktopThumbTileState extends State<_DesktopThumbTile> {
+class _ViewerThumbTileState extends State<_ViewerThumbTile> {
   bool _hovered = false;
 
   @override
@@ -4152,8 +4297,8 @@ class _DesktopThumbTileState extends State<_DesktopThumbTile> {
           opacity: opacity,
           duration: const Duration(milliseconds: 140),
           child: Container(
-            width: 48,
-            height: 48,
+            width: widget.size,
+            height: widget.size,
             decoration: ShapeDecoration(
               color: Colors.white.withValues(alpha: 0.06),
               shape: RoundedSuperellipseBorder(
@@ -4174,8 +4319,8 @@ class _DesktopThumbTileState extends State<_DesktopThumbTile> {
                     ? IgnorePointer(
                         child: DiscourseSvgView(
                           url: widget.svgUrl!,
-                          width: 44,
-                          height: 44,
+                          width: widget.size - 4,
+                          height: widget.size - 4,
                         ),
                       )
                     : Image(

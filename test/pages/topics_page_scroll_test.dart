@@ -1,10 +1,13 @@
 import 'dart:async';
 
+import 'package:app_icons/app_icons.dart';
+import 'package:common_ui/common_ui.dart' show InputFieldShell, TopBarIconScope;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/l10n/s.dart';
 import 'package:fluxdo/models/category.dart';
+import 'package:fluxdo/models/read_later_item.dart';
 import 'package:fluxdo/models/shortcut_binding.dart';
 import 'package:fluxdo/models/topic.dart';
 import 'package:fluxdo/models/user.dart';
@@ -16,15 +19,20 @@ import 'package:fluxdo/providers/message_bus/topic_list_events.dart';
 import 'package:fluxdo/providers/message_bus/topic_tracking_providers.dart';
 import 'package:fluxdo/providers/preferences_provider.dart';
 import 'package:fluxdo/providers/pinned_categories_provider.dart';
+import 'package:fluxdo/providers/read_later_provider.dart';
 import 'package:fluxdo/providers/selected_topic_provider.dart';
 import 'package:fluxdo/providers/shortcut_provider.dart';
 import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/providers/topic_list/topic_list_provider.dart';
 import 'package:fluxdo/providers/topic_list/tab_state_provider.dart';
 import 'package:fluxdo/services/local_notification_service.dart';
+import 'package:fluxdo/services/preloaded_data_service.dart';
+import 'package:fluxdo/utils/app_scroll_behavior.dart';
 import 'package:fluxdo/utils/paged_async_notifier.dart';
 import 'package:fluxdo/utils/platform_utils.dart';
 import 'package:fluxdo/widgets/common/positioned_stream_list.dart';
+import 'package:fluxdo/widgets/common/search_capsule.dart';
+import 'package:fluxdo/widgets/read_later/read_later_overlay.dart';
 import 'package:fluxdo/widgets/topic/topic_list_update_banner.dart';
 import 'package:fluxdo/widgets/topic/pinned_topics_header.dart';
 import 'package:fluxdo/widgets/topic/topic_card.dart';
@@ -159,6 +167,7 @@ void main() {
         container: container,
         child: TranslationProvider(
           child: MaterialApp(
+            scrollBehavior: appScrollBehavior,
             navigatorKey: navigatorKey,
             locale: const Locale('zh'),
             supportedLocales: AppLocaleUtils.supportedLocales,
@@ -240,6 +249,186 @@ void main() {
   void nextTopic(WidgetTester tester) =>
       invokeShortcut(tester, ShortcutAction.nextItem);
 
+  void saveForLater(int id) {
+    container
+        .read(readLaterProvider.notifier)
+        .add(
+          ReadLaterItem(
+            topicId: id,
+            title: '待阅读的话题 $id',
+            scrollToPostNumber: 12,
+            addedAt: DateTime.now(),
+          ),
+        );
+  }
+
+  final resume = find.byKey(const ValueKey('read-later-resume'));
+  final allSaved = find.byKey(const ValueKey('read-later-all'));
+  final toolbarBook = find.descendant(
+    of: find.byType(TopBarIconScope),
+    matching: find.byIcon(Symbols.book_ribbon_rounded),
+  );
+
+  testWidgets('直接点搜索栏立即聚焦，右缘固定，首页菜单保持原位和尺寸', (tester) async {
+    PlatformUtils.debugDesktopOverride = false;
+    PreloadedDataService().debugSeed(
+      siteSettings: {'ai_embeddings_semantic_search_enabled': false},
+      loaded: true,
+    );
+    addTearDown(
+      () => PreloadedDataService().debugSeed(siteSettings: null, loaded: false),
+    );
+    await mount(tester, size: const Size(390, 844));
+    final menu = find.byIcon(Symbols.menu_rounded);
+    final field = find.byType(InputFieldShell);
+    final origin = tester.getRect(field);
+    final menuOrigin = tester.getCenter(menu);
+    final editable = tester.state<EditableTextState>(find.byType(EditableText));
+    await tester.tap(find.byType(SearchCapsule));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(
+      tester.state<EditableTextState>(find.byType(EditableText)),
+      same(editable),
+    );
+    expect(tester.getRect(field), origin);
+    await tester.pump(const Duration(milliseconds: 65));
+    final midway = tester.getRect(field);
+    expect(midway.top, inExclusiveRange(4, origin.top));
+    expect(midway.width, inExclusiveRange(origin.width - 44, origin.width));
+    expect(midway.right, closeTo(origin.right, 0.1));
+    expect(tester.getCenter(menu), menuOrigin);
+    final icon = tester.renderObject<RenderBox>(menu);
+    final paintedWidth =
+        icon.localToGlobal(Offset(icon.size.width, 0)).dx -
+        icon.localToGlobal(Offset.zero).dx;
+    expect(paintedWidth, icon.size.width);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(field).dy, menuOrigin.dy + 4);
+    expect(tester.getRect(field).width, origin.width - 44);
+    await tester.tap(find.byType(BackButton));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 70));
+    expect(tester.getRect(field).top, inExclusiveRange(4, origin.top));
+    expect(tester.getCenter(menu), menuOrigin);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(menu), menuOrigin);
+    expect(tester.getRect(field), origin);
+    expect(tester.testTextInput.isVisible, isFalse);
+  });
+
+  testWidgets('内嵌续读条只在首页信息流显示，滚出屏幕后顶栏不出现书本', (tester) async {
+    PlatformUtils.debugDesktopOverride = false;
+    saveForLater(301);
+    await mount(tester, size: const Size(390, 844));
+    expect(list(tester).itemKeys, isNot(contains('topics-read-later')));
+    expect(toolbarBook, findsNothing);
+
+    await container.read(preferencesProvider.notifier).setReadLaterInFeed(true);
+    await tester.pumpAndSettle();
+    expect(
+      list(tester).itemKeys,
+      containsAllInOrder([
+        'topics-filter-hint',
+        'topics-read-later',
+        'topics-pinned-header',
+      ]),
+    );
+    expect(resume.hitTestable(), findsOneWidget);
+    expect(toolbarBook, findsNothing);
+    saveForLater(302);
+    await tester.pumpAndSettle();
+    expect(find.text('待阅读的话题 302'), findsOneWidget);
+    expect(find.text('待阅读的话题 301'), findsNothing);
+    await tester.tap(allSaved);
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsOneWidget);
+    navigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+
+    await jump(tester, 90);
+    expect(resume.hitTestable(), findsNothing);
+    expect(find.byType(TopBarIconScope), findsWidgets);
+    expect(toolbarBook, findsNothing);
+    container.read(scrollToTopProvider.notifier).trigger();
+    await tester.pumpAndSettle();
+    expect(toolbarBook, findsNothing);
+    expect(resume.hitTestable(), findsOneWidget);
+    await dispose(tester);
+  });
+
+  testWidgets('内嵌清单为空时不占位，滚动中增删或切换入口保持当前话题位置', (tester) async {
+    final prefs = container.read(preferencesProvider.notifier);
+    await prefs.setReadLaterInFeed(true);
+    await prefs.setHideBarOnScroll(false);
+    await mount(tester, size: const Size(320, 568));
+    expect(list(tester).itemKeys, isNot(contains('topics-read-later')));
+    expect(toolbarBook, findsNothing);
+    await jump(tester, 90);
+    final before = tester.getTopLeft(row(90)).dy;
+    saveForLater(303);
+    await tester.pumpAndSettle();
+    expect(list(tester).itemKeys, contains('topics-read-later'));
+    expect(toolbarBook, findsNothing);
+    expect(tester.getTopLeft(row(90)).dy, closeTo(before, 0.5));
+    container.read(readLaterProvider.notifier).remove(303);
+    await tester.pumpAndSettle();
+    expect(toolbarBook, findsNothing);
+    expect(list(tester).itemKeys, isNot(contains('topics-read-later')));
+    expect(tester.getTopLeft(row(90)).dy, closeTo(before, 0.5));
+    saveForLater(304);
+    await tester.pumpAndSettle();
+    await prefs.setReadLaterInFeed(false);
+    await tester.pumpAndSettle();
+    expect(toolbarBook, findsNothing);
+    expect(list(tester).itemKeys, isNot(contains('topics-read-later')));
+    expect(tester.getTopLeft(row(90)).dy, closeTo(before, 0.5));
+    await dispose(tester);
+  });
+
+  testWidgets('双栏从续读条和清单定位保存楼层，分类不显示入口', (tester) async {
+    container.read(pinnedCategoriesProvider.notifier).add(2);
+    await container.read(preferencesProvider.notifier).setReadLaterInFeed(true);
+    saveForLater(301);
+    saveForLater(302);
+    await mount(tester);
+    await tester.tap(resume);
+    await tester.pumpAndSettle();
+    expect(container.read(selectedTopicProvider).topicId, 302);
+    expect(container.read(selectedTopicProvider).scrollToPostNumber, 12);
+    expect(navigatorKey.currentState!.canPop(), isFalse);
+
+    await tester.tap(allSaved);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('切换到悬浮球'));
+    await tester.pumpAndSettle();
+    expect(resume, findsNothing);
+    expect(find.byType(ReadLaterOverlay), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReadLaterOverlay),
+        matching: find.byKey(const ValueKey(301)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(container.read(selectedTopicProvider).topicId, 301);
+    expect(container.read(selectedTopicProvider).scrollToPostNumber, 12);
+    expect(navigatorKey.currentState!.canPop(), isFalse);
+    await container.read(preferencesProvider.notifier).setReadLaterInFeed(true);
+    await tester.pumpAndSettle();
+    invokeShortcut(tester, ShortcutAction.nextTab);
+    await tester.pumpAndSettle();
+    expect(container.read(currentTabCategoryIdProvider), 2);
+    expect(list(tester).itemKeys, isNot(contains('topics-read-later')));
+    expect(toolbarBook, findsNothing);
+    invokeShortcut(tester, ShortcutAction.previousTab);
+    await tester.pumpAndSettle();
+    expect(resume.hitTestable(), findsOneWidget);
+    expect(toolbarBook, findsNothing);
+    await dispose(tester);
+  });
+
   testWidgets('首页斜向竖滑不拉出抽屉，明确右滑仍跟手拉出', (tester) async {
     PlatformUtils.debugDesktopOverride = false;
     await mount(tester, size: const Size(390, 844), withBottomNavigation: true);
@@ -285,7 +474,11 @@ void main() {
     expect(container.read(currentTabCategoryIdProvider), isNull);
     await diagonal.cancel();
     await tester.pumpAndSettle();
-    await tester.dragFrom(const Offset(320, 450), const Offset(-280, -20));
+    await tester.dragFrom(
+      const Offset(320, 450),
+      const Offset(-280, -20),
+      touchSlopX: 30,
+    );
     await tester.pumpAndSettle();
     expect(container.read(currentTabCategoryIdProvider), 2);
     await dispose(tester);

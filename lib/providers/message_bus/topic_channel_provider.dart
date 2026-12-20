@@ -17,9 +17,36 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
   TopicChannelNotifier(this.topicId);
   final int topicId;
 
+  late MessageBusService _messageBus;
+  late String _topicChannel;
+  MessageBusCallback? _onTopicMessage;
+  bool _topicSubscribed = false;
+
+  /// 依赖刷新触发 build 重跑时暂存当前游标，避免重建后退回 -1 漏消息
+  int? _preservedTopicLastMessageId;
+  int _generation = 0;
   @override
   TopicChannelState build() {
+    final gen = ++_generation;
     _disposed = false;
+    _topicSubscribed = false;
+
+    // 与 TopicDetailNotifier 对齐 30 秒保活：布局切换、分栏挪槽等短暂
+    // 重建期间不断订 /topic/:id，避免丢失 lastMessageId 后以 -1 重订漏楼
+    final link = ref.keepAlive();
+    Timer? disposeTimer;
+    var expiredByIdle = false;
+    ref.onCancel(() {
+      disposeTimer = Timer(const Duration(seconds: 30), () {
+        expiredByIdle = true;
+        link.close();
+      });
+    });
+    ref.onResume(() {
+      disposeTimer?.cancel();
+      disposeTimer = null;
+    });
+
     // 确保 MessageBus 已 configure（域名配置），避免用主站域名轮询
     ref.watch(messageBusInitProvider);
     final messageBus = ref.watch(messageBusServiceProvider);
@@ -27,8 +54,10 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
     final topicChannel = '/topic/$topicId';
     final reactionsChannel = '/topic/$topicId/reactions';
     final presenceChannel = '/presence/discourse-presence/reply/$topicId';
-
+    _messageBus = messageBus;
+    _topicChannel = topicChannel;
     void onTopicMessage(MessageBusMessage message) {
+      if (_disposed || !ref.mounted || gen != _generation) return;
       final data = message.data;
       if (data is! Map<String, dynamic>) return;
 
@@ -190,6 +219,12 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
           }
           break;
 
+        case 'calendar_change':
+          if (postId != null) {
+            _addPostUpdate(postId, TopicMessageType.calendarChanged, updatedAt);
+          }
+          break;
+
         case 'policy_change':
           // discourse-policy 插件：接受/撤销状态变更。
           // 服务端 publish 时 post.updated_at 不会改（policy 不改帖子内容），
@@ -226,6 +261,7 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
     }
 
     void onPresenceMessage(MessageBusMessage message) {
+      if (_disposed || !ref.mounted || gen != _generation) return;
       final data = message.data;
       debugPrint('[Presence] 收到消息: $data');
 
@@ -284,7 +320,9 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
         _typingDebounce ??= Timer(const Duration(milliseconds: 200), () {
           _typingDebounce = null;
           final pending = _pendingTypingUsers;
-          if (_disposed || pending == null) return;
+          if (_disposed || !ref.mounted || gen != _generation || pending == null) {
+            return;
+          }
           _pendingTypingUsers = null;
           state = state.copyWith(typingUsers: pending);
         });
@@ -292,6 +330,7 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
     }
 
     void onReactionsMessage(MessageBusMessage message) {
+      if (_disposed || !ref.mounted || gen != _generation) return;
       final data = message.data;
       if (data is! Map<String, dynamic>) return;
 
@@ -302,26 +341,64 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
       _addPostUpdate(postId, TopicMessageType.acted, DateTime.now());
     }
 
-    messageBus.subscribe(topicChannel, onTopicMessage);
+    _onTopicMessage = onTopicMessage;
+
+    // 仅在已有位点（依赖刷新重建续接，或已有缓存详情快照）时立即订阅
+    // /topic/:id；首屏加载中则等待详情返回 message_bus_last_id 后再由
+    // subscribeTopicChannel() 订阅，避免以 -1 订阅触发 /__status 跳过新楼层。
+    final preservedLastId = _preservedTopicLastMessageId;
+    _preservedTopicLastMessageId = null;
+    if (preservedLastId != null) {
+      subscribeTopicChannel(messageBusLastId: preservedLastId);
+    } else {
+      final activeParams = TopicDetailNotifier.activeParamsFor(topicId);
+      final cachedDetail = activeParams == null
+          ? null
+          : ref.read(topicDetailProvider(activeParams)).value;
+      if (cachedDetail != null) {
+        subscribeTopicChannel(messageBusLastId: cachedDetail.messageBusLastId);
+      }
+    }
+
     messageBus.subscribe(reactionsChannel, onReactionsMessage);
     messageBus.subscribe(presenceChannel, onPresenceMessage);
 
     // 异步加载初始 presence 状态
-    _loadInitialPresence(
-      service,
-      messageBus,
-      presenceChannel,
-      topicId,
-      onPresenceMessage,
+    unawaited(
+      _loadInitialPresence(
+        service,
+        messageBus,
+        presenceChannel,
+        topicId,
+        generation: gen,
+      ),
     );
 
     ref.onDispose(() {
+      disposeTimer?.cancel();
+      disposeTimer = null;
+      final lastTopicId = _topicSubscribed
+          ? messageBus.lastMessageIdFor(topicChannel)
+          : null;
+      if (!expiredByIdle && lastTopicId != null) {
+        _preservedTopicLastMessageId = lastTopicId;
+      } else {
+        _preservedTopicLastMessageId = null;
+      }
+      if (_generation == gen) {
+        _generation++;
+      }
       _disposed = true;
       _pendingUpdates.clear();
+      _flushScheduled = false;
       _typingDebounce?.cancel();
       _typingDebounce = null;
       _pendingTypingUsers = null;
-      messageBus.unsubscribe(topicChannel, onTopicMessage);
+      if (_topicSubscribed) {
+        _topicSubscribed = false;
+        messageBus.unsubscribe(topicChannel, onTopicMessage);
+      }
+      _onTopicMessage = null;
       messageBus.unsubscribe(reactionsChannel, onReactionsMessage);
       messageBus.unsubscribe(presenceChannel, onPresenceMessage);
     });
@@ -329,15 +406,32 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
     return const TopicChannelState();
   }
 
+  /// 带服务端 `message_bus_last_id` 订阅 `/topic/:id`（幂等）。
+  ///
+  /// 对齐 Discourse TopicController.subscribe()：首次订阅从快照位点起续接，
+  /// 后续整页刷新若拿到更新的位点则仅单调推进，绝不重复注册回调或回拨游标。
+  void subscribeTopicChannel({int? messageBusLastId}) {
+    final callback = _onTopicMessage;
+    if (_disposed || !ref.mounted || callback == null) return;
+    final effectiveId = messageBusLastId ?? -1;
+    if (!_topicSubscribed) {
+      _topicSubscribed = true;
+      _messageBus.subscribeWithMessageId(_topicChannel, callback, effectiveId);
+    } else if (messageBusLastId != null) {
+      _messageBus.advanceLastMessageId(_topicChannel, messageBusLastId);
+    }
+  }
+
   Future<void> _loadInitialPresence(
     DiscourseService service,
     MessageBusService messageBus,
     String presenceChannel,
-    int topicId,
-    void Function(MessageBusMessage) onMessage,
-  ) async {
+    int topicId, {
+    required int generation,
+  }) async {
     try {
       final presence = await service.getPresence(topicId);
+      if (_disposed || !ref.mounted || generation != _generation) return;
       debugPrint(
         '[Presence] 初始状态: users=${presence.users.length}, messageId=${presence.messageId}',
       );
@@ -349,15 +443,13 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
           .where((u) => u.id != currentUserId)
           .toList();
 
-      state = state.copyWith(typingUsers: filteredUsers);
+      // 先单调推进已订阅频道的游标再对外发布 state：
+      // 防止 listener 在 state 同步通知内 invalidate/dispose 后误把已退订回调重挂回总线。
+      if (presence.messageId >= 0) {
+        messageBus.advanceLastMessageId(presenceChannel, presence.messageId);
+      }
 
-      // 更新订阅的 messageId，避免重复接收旧消息
-      messageBus.unsubscribe(presenceChannel, onMessage);
-      messageBus.subscribeWithMessageId(
-        presenceChannel,
-        onMessage,
-        presence.messageId,
-      );
+      state = state.copyWith(typingUsers: filteredUsers);
     } catch (e) {
       debugPrint('[Presence] 初始化失败: $e');
       // 订阅已经在 build() 中完成，这里不需要再次订阅
@@ -403,6 +495,7 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
   List<TypingUser>? _pendingTypingUsers;
 
   void _enqueueUpdate(PostUpdate update) {
+    if (_disposed || !ref.mounted) return;
     // 批内去重:同帖同类型只留最新(积压里同一帖的多条 reactions/liked
     // 只有最终状态有意义)。boost 是增量事件,每条独立,不去重。
     final isIncremental =
@@ -416,9 +509,11 @@ class TopicChannelNotifier extends Notifier<TopicChannelState> {
     _pendingUpdates.add(update);
     if (_flushScheduled) return;
     _flushScheduled = true;
+    final gen = _generation;
     scheduleMicrotask(() {
+      if (gen != _generation) return;
       _flushScheduled = false;
-      if (_disposed || _pendingUpdates.isEmpty) return;
+      if (_disposed || !ref.mounted || _pendingUpdates.isEmpty) return;
       final batch = List<PostUpdate>.unmodifiable(_pendingUpdates);
       _pendingUpdates.clear();
       state = state.copyWith(

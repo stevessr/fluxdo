@@ -1131,8 +1131,6 @@ document.close();
                                         userAgent: AppConstants
                                             .webViewUserAgentOverride,
                                       ),
-                                      initialUserScripts:
-                                          WebViewSettings.compatPolyfillScripts,
                                       onReceivedServerTrustAuthRequest:
                                           (_, challenge) =>
                                               WebViewSettings.handleServerTrustAuthRequest(

@@ -21,6 +21,10 @@ class ComposerKeyboardDismissController extends ChangeNotifier
 
   static const _channel = MethodChannel('com.fluxdo/interactive_keyboard');
   static const settleDuration = Duration(milliseconds: 300);
+
+  /// 方向反转死区（px）：防止下滑超过关闭阈值后，松手瞬间的微小反向上抖
+  /// 把本应关闭的键盘误判为回弹。
+  static const double directionDeadZone = 1.5;
   static final _sessions = <int, ComposerKeyboardDismissController>{};
   static int _nextSession = 0;
   static bool _handlerInstalled = false;
@@ -48,7 +52,8 @@ class ComposerKeyboardDismissController extends ChangeNotifier
   double _safeBottom = 0;
   double _screenHeight = 0;
   double _distance = 0;
-  double _lastDelta = 0;
+  bool _movingUp = false;
+  double _reverseRun = 0;
   bool get active => _active;
   double get visibleHeight => math.max(_safeBottom, _height.value);
   bool get awaitingAndroidControl =>
@@ -94,7 +99,8 @@ class ComposerKeyboardDismissController extends ChangeNotifier
     _safeBottom = view.viewPadding.bottom / view.devicePixelRatio;
     _screenHeight = view.physicalSize.height / view.devicePixelRatio;
     _distance = 0;
-    _lastDelta = 0;
+    _movingUp = false;
+    _reverseRun = 0;
     _ending = false;
     _active = true;
     _interactive = false;
@@ -129,7 +135,12 @@ class ComposerKeyboardDismissController extends ChangeNotifier
       }
       if (_disposed || _session != session) return false;
       _interactive = true;
-      _height.value = _initialHeight - _distance;
+      final nextHeight = _initialHeight - _distance;
+      if (_height.value != nextHeight) {
+        _height.value = nextHeight;
+      } else {
+        notifyListeners();
+      }
       await _moveNative(session);
       return true;
     } on MissingPluginException {
@@ -149,7 +160,29 @@ class ComposerKeyboardDismissController extends ChangeNotifier
 
   void update(double delta) {
     if (_session == null || _ending) return;
-    _lastDelta = delta;
+    if (delta != 0) {
+      if (!_movingUp) {
+        if (delta > 0) {
+          _reverseRun = 0;
+        } else {
+          _reverseRun += -delta;
+          if (_reverseRun > directionDeadZone) {
+            _movingUp = true;
+            _reverseRun = 0;
+          }
+        }
+      } else {
+        if (delta < 0) {
+          _reverseRun = 0;
+        } else {
+          _reverseRun += delta;
+          if (_reverseRun > directionDeadZone) {
+            _movingUp = false;
+            _reverseRun = 0;
+          }
+        }
+      }
+    }
     _distance = (_distance + delta).clamp(0.0, _initialHeight);
     // 等系统授予控制权后再一起移动，不能让浮岛先滑进尚未移动的键盘。
     if (_active && _interactive) _height.value = _initialHeight - _distance;
@@ -202,7 +235,7 @@ class ComposerKeyboardDismissController extends ChangeNotifier
     final dismiss =
         !cancel &&
         (velocity > 180 ||
-            (velocity >= -180 && _distance > 32 && _lastDelta >= 0));
+            (velocity >= -180 && _distance > 32 && !_movingUp));
     final ready = await _ready;
     if (_disposed || _session != session) return;
     if (ready != true) {

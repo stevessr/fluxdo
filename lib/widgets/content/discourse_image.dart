@@ -7,6 +7,7 @@ import 'discourse_html_content/image_utils.dart';
 import '../../services/blob_image_cache.dart';
 import '../../services/discourse_cache_manager.dart';
 import '../../services/image_decode_spec_memo.dart';
+import '../../services/media_geometry_memo.dart';
 import '../../pages/image_viewer_page.dart';
 import '../../utils/url_helper.dart';
 import 'svg_view.dart';
@@ -143,16 +144,15 @@ class _DiscourseImageState extends State<DiscourseImage> {
       imageWidget = _buildCachedImage(theme);
     }
 
+    final thumbnail = imageWidget is Image ? imageWidget.image : null;
     // Hero 动画:走 HeroImage 统一件 —— 源端隐藏/占位/飞行起点/裁切插值
     // 都由它保证,style 同时约束 openViewer 侧参数(见 ViewerSourceStyle)。
     if (widget.heroTag != null) {
       imageWidget = HeroImage(
         heroTag: widget.heroTag!,
         style: _viewerStyle,
-        flightImage: _resolvedUrl != null && !_isSvg
-            ? ImageDecodeSpecMemo.peek(_resolvedUrl!)
-            : null,
-        onTap: widget.enableLightbox && !_isSvg ? _openLightbox : null,
+        flightImage: thumbnail,
+        onTap: widget.enableLightbox ? () => _openLightbox(thumbnail) : null,
         child: imageWidget,
       );
       // HeroImage 已带 onTap,不必再套一层 GestureDetector
@@ -160,8 +160,11 @@ class _DiscourseImageState extends State<DiscourseImage> {
     }
 
     // Lightbox(无 heroTag:纯点击打开,无飞行)
-    if (widget.enableLightbox && !_isSvg) {
-      return GestureDetector(onTap: _openLightbox, child: imageWidget);
+    if (widget.enableLightbox) {
+      return GestureDetector(
+        onTap: () => _openLightbox(thumbnail),
+        child: imageWidget,
+      );
     }
 
     return imageWidget;
@@ -171,24 +174,20 @@ class _DiscourseImageState extends State<DiscourseImage> {
   /// multi_frame_codec 的 #85831 / #94205 bug。
   Widget _buildNativeAnimatedImage(ThemeData theme) {
     return Image(
-      key: ValueKey(_resolvedUrl),
-      image: ImageDecodeSpecMemo.remember(
-        _resolvedUrl!,
-        discourseImageProvider(_resolvedUrl!),
-      ),
+      image: ImageDecodeSpecMemo.remember(_resolvedUrl!, _contentProvider()),
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
       gaplessPlayback: true,
       frameBuilder: (context, displayChild, frame, wasSynchronouslyLoaded) {
         if (wasSynchronouslyLoaded || frame != null) return displayChild;
-        return _buildPlaceholder(theme);
+        return _wrapMemoPlaceholder(_buildPlaceholder(theme));
       },
       errorBuilder: (context, error, stack) => _buildErrorWidget(theme),
     );
   }
 
-  Widget _buildCachedImage(ThemeData theme) {
+  ImageProvider _contentProvider() {
     final dpr = MediaQuery.devicePixelRatioOf(context);
 
     // 优化内存占用:始终限制解码尺寸,避免原始分辨率图片占满内存缓存。
@@ -200,17 +199,16 @@ class _DiscourseImageState extends State<DiscourseImage> {
     final cacheHeight = widget.height != null
         ? (widget.height! * dpr).round().clamp(1, _kMaxDecodeHeight)
         : _kMaxDecodeHeight;
+    return resizeContentImage(
+      discourseImageProvider(_resolvedUrl!),
+      width: cacheWidth,
+      height: cacheHeight,
+    );
+  }
 
+  Widget _buildCachedImage(ThemeData theme) {
     return Image(
-      key: ValueKey(_resolvedUrl),
-      image: ImageDecodeSpecMemo.remember(
-        _resolvedUrl!,
-        _cachedProvider ??= sharedImageProvider(
-          _resolvedUrl!,
-          cacheWidth: cacheWidth,
-          cacheHeight: cacheHeight,
-        ),
-      ),
+      image: ImageDecodeSpecMemo.remember(_resolvedUrl!, _contentProvider()),
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
@@ -225,7 +223,7 @@ class _DiscourseImageState extends State<DiscourseImage> {
           child: frame == null
               ? KeyedSubtree(
                   key: const ValueKey('placeholder'),
-                  child: _buildPlaceholder(theme),
+                  child: _wrapMemoPlaceholder(_buildPlaceholder(theme)),
                 )
               : KeyedSubtree(key: const ValueKey('image'), child: child),
         );
@@ -253,8 +251,28 @@ class _DiscourseImageState extends State<DiscourseImage> {
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
-      placeholderBuilder: (_) => _buildPlaceholder(theme),
+      placeholderBuilder: widget.placeholderBuilder != null
+          ? (_) => widget.placeholderBuilder!(context)
+          : null,
       errorBuilder: (_) => _buildErrorWidget(theme),
+    );
+  }
+
+  /// 无声明尺寸时若 [MediaGeometryMemo] 已有历史实测几何，加载阶段预留精确终态高度
+  /// （内部仍渲染原占位，如签名场景的 SizedBox.shrink，避免列表滑回/重进时从 0px 跳变）。
+  Widget _wrapMemoPlaceholder(Widget child) {
+    if (widget.width != null || widget.height != null) return child;
+    final url = _resolvedUrl;
+    if (url == null) return child;
+    final memo = MediaGeometryMemo.peek(url);
+    if (memo == null || memo.$1 <= 0 || memo.$2 <= 0) return child;
+    return Align(
+      alignment: Alignment.centerLeft,
+      heightFactor: 1.0,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: memo.$1, maxHeight: memo.$2),
+        child: AspectRatio(aspectRatio: memo.$1 / memo.$2, child: child),
+      ),
     );
   }
 
@@ -307,13 +325,14 @@ class _DiscourseImageState extends State<DiscourseImage> {
       ? const ViewerSourceStyle.cover(radius: 0)
       : const ViewerSourceStyle.contain();
 
-  void _openLightbox() {
+  void _openLightbox(ImageProvider? thumbnail) {
     final args = _viewerStyle.openViewerArgs;
     ImageViewerPage.open(
       context,
       _resolvedUrl!,
       heroTag: widget.heroTag,
       thumbnailUrl: _resolvedUrl,
+      thumbnailProvider: thumbnail,
       galleryImages: widget.galleryImages.isNotEmpty
           ? widget.galleryImages
           : null,

@@ -67,6 +67,21 @@ open class MainActivity : FlutterFragmentActivity() {
         const val RENDER_FAST_PREFS_FILE = "render_backend_fast"
         const val RENDER_FAST_PREF_KEY = "renderer_gles"
 
+        /**
+         * 读兼容模式开关，优先读只含一个 boolean 的快照文件。
+         *
+         * 快照不存在（旧版本升级上来、还没经过一次 Dart 写入）时才回退去
+         * 解析插件的大文件，保证设置不丢。
+         */
+        internal fun isGlesCompatEnabled(context: Context): Boolean {
+            val fast = context.getSharedPreferences(RENDER_FAST_PREFS_FILE, Context.MODE_PRIVATE)
+            if (fast.contains(RENDER_FAST_PREF_KEY)) {
+                return fast.getBoolean(RENDER_FAST_PREF_KEY, false)
+            }
+            return context.getSharedPreferences(RENDER_GLES_PREFS_FILE, Context.MODE_PRIVATE)
+                .getBoolean(RENDER_GLES_PREF_KEY, false)
+        }
+
         // 已登记的启动屏主题（只存一个短字符串的独立小文件，onCreate 同步读）
         private const val SPLASH_PREFS_FILE = "launch_splash"
         private const val SPLASH_REGISTERED_KEY = "registered_theme"
@@ -269,11 +284,11 @@ open class MainActivity : FlutterFragmentActivity() {
     private var interactiveKeyboardChannel: InteractiveKeyboardChannel? = null
     private var vpnBypassChannel: VpnBypassChannel? = null
     private var picoVrChannel: PicoVrChannel? = null
-    private var publicFileChannel: PublicFileChannel? = null
-    private var mediaTranscodeChannel: MediaTranscodeChannel? = null
     private var browserSafeAreaChannel: BrowserSafeAreaChannel? = null
     private var externalPluginChannel: ExternalPluginChannel? = null
     private var webViewSurfaceChannel: WebViewSurfaceChannel? = null
+    private var publicFileChannel: PublicFileChannel? = null
+    private var mediaTranscodeBinding: MediaTranscodeChannel.Binding? = null
 
     // Cookie IPC 专用后台线程。CookieManager 的 getCookie / setCookie /
     // getCookieInfo 可从任意线程调用(Chromium cookie store 在自己的 IO
@@ -305,6 +320,15 @@ open class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        publicFileChannel?.unbind(
+            activity = this,
+            engineDestroying = shouldDestroyEngineWithHost(),
+        )
+        publicFileChannel = null
+        if (shouldDestroyEngineWithHost()) {
+            mediaTranscodeBinding?.unbind(engineDestroying = true)
+            mediaTranscodeBinding = null
+        }
         cookieThread?.quitSafely()
         cookieThread = null
         cookieHandler = null
@@ -312,14 +336,28 @@ open class MainActivity : FlutterFragmentActivity() {
     }
 
     // SAF「另存为」建档结果先给 PublicFileChannel 认领,不是它的再交给插件
+    @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (externalPluginChannel?.handleActivityResult(requestCode, resultCode, data) == true) return
         if (publicFileChannel?.handleActivityResult(requestCode, resultCode, data) == true) return
+        if (PublicFileChannel.isOwnedSafRequestCode(requestCode)) return
         if (picoVrChannel?.handleActivityResult(requestCode, resultCode, data) == true) return
         super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        HcppOverlayWorkaroundFlutterJNI.unbindHost(flutterEngine)
+        publicFileChannel?.unbind(
+            activity = this,
+            engine = flutterEngine,
+            engineDestroying = shouldDestroyEngineWithHost(),
+        )
+        publicFileChannel = null
+        mediaTranscodeBinding?.unbind(
+            engine = flutterEngine,
+            engineDestroying = shouldDestroyEngineWithHost(),
+        )
+        mediaTranscodeBinding = null
         splashChannel?.setMethodCallHandler(null)
         splashChannel = null
         interactiveKeyboardChannel?.dispose()
@@ -352,25 +390,10 @@ open class MainActivity : FlutterFragmentActivity() {
     // 由当前 Activity 创建并持有，必须随宿主销毁，避免 embedding 将其
     // 视为可长期复用的外部引擎而泄漏原生/GPU 资源。
     override fun provideFlutterEngine(context: Context): FlutterEngine? {
-        if (!readGlesCompatEnabled()) return null
+        if (!isGlesCompatEnabled(context)) return null
         ownsProvidedFlutterEngine = true
         Log.i(RENDER_TAG, "启用 Skia/OpenGL ES 兼容模式（--enable-impeller=false）")
         return FlutterEngine(context, arrayOf("--enable-impeller=false"))
-    }
-
-    /**
-     * 读兼容模式开关，优先读只含一个 boolean 的快照文件。
-     *
-     * 快照不存在（旧版本升级上来、还没经过一次 Dart 写入）时才回退去
-     * 解析插件的大文件，保证设置不丢。
-     */
-    private fun readGlesCompatEnabled(): Boolean {
-        val fast = getSharedPreferences(RENDER_FAST_PREFS_FILE, Context.MODE_PRIVATE)
-        if (fast.contains(RENDER_FAST_PREF_KEY)) {
-            return fast.getBoolean(RENDER_FAST_PREF_KEY, false)
-        }
-        return getSharedPreferences(RENDER_GLES_PREFS_FILE, Context.MODE_PRIVATE)
-            .getBoolean(RENDER_GLES_PREF_KEY, false)
     }
 
     override fun shouldDestroyEngineWithHost(): Boolean =
@@ -380,6 +403,7 @@ open class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        HcppOverlayWorkaroundFlutterJNI.bindHost(this, flutterEngine)
         browserSafeAreaChannel?.dispose()
         browserSafeAreaChannel = BrowserSafeAreaChannel(flutterEngine)
         externalPluginChannel?.dispose()
@@ -407,18 +431,19 @@ open class MainActivity : FlutterFragmentActivity() {
         vpnBypassChannel = VpnBypassChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         // 公平内存预警 → Dart 标准 memoryPressure 的转发依赖 engine 引用
         FairMemoryReceiver.attachEngine(flutterEngine)
-        // 媒体转码通道(音视频压缩到 4MB:media3 Transformer 硬编)
-        mediaTranscodeChannel?.dispose()
-        mediaTranscodeChannel = MediaTranscodeChannel().also {
-            it.register(this, flutterEngine.dartExecutor.binaryMessenger)
-        }
-        // 按窗口隔离 SAF 回调、转码作业，避免相互串线。
-        publicFileChannel?.dispose()
-        publicFileChannel = PublicFileChannel(this).also {
-            it.register(flutterEngine.dartExecutor.binaryMessenger)
-        }
-        // 原生插件框架的文件通道与 Android 网络路由通道。
+        // 媒体转码通道(音视频压缩到站点上限:media3 Transformer 硬编)
+        mediaTranscodeBinding?.unbind(engine = flutterEngine)
+        mediaTranscodeBinding = MediaTranscodeChannel.register(
+            applicationContext,
+            flutterEngine,
+        )
+        // AVIF 解码(后台任务队列,避开系统解码器让 UI 线程等 IO 线程)
+        AndroidAvifChannel.register(flutterEngine.dartExecutor.binaryMessenger)
+        // 公共文件落盘通道(MediaStore 下载目录 / SAF 另存为 / 打开 content uri)
+        publicFileChannel?.unbind(activity = this)
+        publicFileChannel = PublicFileChannel.bind(this, flutterEngine)
         PluginFileChannel.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        AndroidSecretStoreChannel.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         NetworkRouteChannel.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         picoVrChannel?.dispose()
         picoVrChannel = PicoVrChannel(this, flutterEngine.dartExecutor.binaryMessenger)

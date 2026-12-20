@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -202,6 +203,9 @@ class DiscourseCookService {
         value['hidden'] is! bool) {
       return false;
     }
+    if (value.containsKey('leading_space') && value['leading_space'] is! bool) {
+      return false;
+    }
     final attrs = value['attrs'];
     if (attrs != null &&
         (attrs is! List ||
@@ -230,6 +234,10 @@ class DiscourseCookService {
             children.every((child) => _isEditorToken(child, depth + 1)));
   }
 
+  /// 供测试校验编辑 token DTO 结构（含可选 `leading_space` 布尔字段）。
+  @visibleForTesting
+  static bool isValidEditorToken(dynamic value) => _isEditorToken(value);
+
   /// 客户端 cook 输出的 Dart 后处理（纯函数，可单测）。
   ///
   /// mention：客户端 cook 输出 `<span class="mention">@user</span>`（服务端
@@ -254,9 +262,182 @@ class DiscourseCookService {
   // 的 oneboxer 缓存 → 重 cook 时占位替换成卡片/标题）
   // -------------------------------------------------------------------
 
-  /// 已请求过的 URL（成功已 seed / 失败不重试），进程级
-  final Set<String> _oneboxAttempted = {};
-  final Set<String> _inlineOneboxAttempted = {};
+  /// 已请求过的 URL（成功已 seed / 失败不重试），进程级 LRU 上限
+  @visibleForTesting
+  static const int oneboxAttemptedLimit = 512;
+  @visibleForTesting
+  static const int inlineOneboxAttemptedLimit = 1024;
+  final LinkedHashSet<String> _oneboxAttempted = LinkedHashSet<String>();
+  final LinkedHashSet<String> _inlineOneboxAttempted = LinkedHashSet<String>();
+
+  static bool _recordAttempted(
+    LinkedHashSet<String> set,
+    String url,
+    int limit,
+  ) {
+    if (set.remove(url)) {
+      set.add(url);
+      return false;
+    }
+    set.add(url);
+    while (set.length > limit) {
+      set.remove(set.first);
+    }
+    return true;
+  }
+
+  @visibleForTesting
+  bool debugRecordOneboxAttempted(String url) =>
+      _recordAttempted(_oneboxAttempted, url, oneboxAttemptedLimit);
+
+  @visibleForTesting
+  bool debugRecordInlineOneboxAttempted(String url) => _recordAttempted(
+    _inlineOneboxAttempted,
+    url,
+    inlineOneboxAttemptedLimit,
+  );
+
+  @visibleForTesting
+  int get debugOneboxAttemptedCount => _oneboxAttempted.length;
+
+  @visibleForTesting
+  int get debugInlineOneboxAttemptedCount => _inlineOneboxAttempted.length;
+
+  @visibleForTesting
+  bool debugHasOneboxAttempted(String url) => _oneboxAttempted.contains(url);
+
+  @visibleForTesting
+  bool debugHasInlineOneboxAttempted(String url) =>
+      _inlineOneboxAttempted.contains(url);
+
+  /// 编辑器 Onebox 成功 LRU 缓存（仅缓存成功结果，失败不缓存以支持重试）。
+  static const int _kOneboxHtmlCacheLimit = 100;
+  static const int _kInlineOneboxCacheLimit = 200;
+  final LinkedHashMap<String, String> _oneboxHtmlCache =
+      LinkedHashMap<String, String>();
+  final LinkedHashMap<String, ({String title, String? cssClass})>
+      _inlineOneboxCache =
+      LinkedHashMap<String, ({String title, String? cssClass})>();
+
+  Future<String?> Function(
+    String url, {
+    int? categoryId,
+    int? topicId,
+    bool refresh,
+  })? _oneboxPreviewFetcherOverride;
+  Future<Map<String, ({String title, String? cssClass})>> Function(
+    List<String> urls, {
+    int? categoryId,
+    int? topicId,
+  })? _inlineOneboxFetcherOverride;
+
+  /// 测试用：清理成功缓存与重置 fetcher override。
+  @visibleForTesting
+  void resetOneboxCachesForTest({
+    Future<String?> Function(
+      String url, {
+      int? categoryId,
+      int? topicId,
+      bool refresh,
+    })?
+    oneboxPreviewFetcher,
+    Future<Map<String, ({String title, String? cssClass})>> Function(
+      List<String> urls, {
+      int? categoryId,
+      int? topicId,
+    })?
+    inlineOneboxFetcher,
+  }) {
+    _oneboxAttempted.clear();
+    _inlineOneboxAttempted.clear();
+    _oneboxHtmlCache.clear();
+    _inlineOneboxCache.clear();
+    _oneboxPreviewFetcherOverride = oneboxPreviewFetcher;
+    _inlineOneboxFetcherOverride = inlineOneboxFetcher;
+  }
+
+  /// 拉取块级 Onebox HTML（带成功 LRU 缓存；失败不缓存；[refresh] 为 true 绕过缓存）。
+  Future<String?> fetchOneboxHtml(
+    String url, {
+    bool refresh = false,
+    int? categoryId,
+    int? topicId,
+  }) async {
+    final trimmedUrl = url.trim();
+    if (trimmedUrl.isEmpty) return null;
+
+    if (!refresh) {
+      final cached = _oneboxHtmlCache.remove(trimmedUrl);
+      if (cached != null) {
+        _oneboxHtmlCache[trimmedUrl] = cached;
+        return cached;
+      }
+    }
+
+    final fetcher = _oneboxPreviewFetcherOverride ??
+        DiscourseService().fetchOneboxPreview;
+    final html = await fetcher(
+      trimmedUrl,
+      categoryId: categoryId,
+      topicId: topicId,
+      refresh: refresh,
+    );
+    if (html == null || !isValidOneboxHtml(html, url: trimmedUrl)) {
+      return null;
+    }
+
+    _oneboxHtmlCache.remove(trimmedUrl);
+    _oneboxHtmlCache[trimmedUrl] = html;
+    while (_oneboxHtmlCache.length > _kOneboxHtmlCacheLimit) {
+      _oneboxHtmlCache.remove(_oneboxHtmlCache.keys.first);
+    }
+    return html;
+  }
+
+  /// 批量拉取行内 Onebox 标题（带成功 LRU 缓存；仅缓存非空 title 成功条目，失败不缓存）。
+  Future<Map<String, ({String title, String? cssClass})>>
+      fetchInlineOneboxTitles(
+    List<String> urls, {
+    int? categoryId,
+    int? topicId,
+  }) async {
+    final result = <String, ({String title, String? cssClass})>{};
+    if (urls.isEmpty) return result;
+
+    final missing = <String>[];
+    final seen = <String>{};
+    for (final raw in urls) {
+      final u = raw.trim();
+      if (u.isEmpty || !seen.add(u)) continue;
+      final cached = _inlineOneboxCache.remove(u);
+      if (cached != null) {
+        _inlineOneboxCache[u] = cached;
+        result[u] = cached;
+      } else {
+        missing.add(u);
+      }
+    }
+
+    if (missing.isEmpty) return result;
+
+    final fetcher = _inlineOneboxFetcherOverride ??
+        DiscourseService().fetchInlineOneboxes;
+    final fetched = await fetcher(
+      missing,
+      categoryId: categoryId,
+      topicId: topicId,
+    );
+    for (final entry in fetched.entries) {
+      if (entry.value.title.isEmpty) continue;
+      result[entry.key] = entry.value;
+      _inlineOneboxCache.remove(entry.key);
+      _inlineOneboxCache[entry.key] = entry.value;
+      while (_inlineOneboxCache.length > _kInlineOneboxCacheLimit) {
+        _inlineOneboxCache.remove(_inlineOneboxCache.keys.first);
+      }
+    }
+    return result;
+  }
 
   /// 解析 [cooked] 中的未完成 onebox 占位。
   ///
@@ -274,7 +455,9 @@ class DiscourseCookService {
     // 块级：串行
     for (final url in targets.blockUrls) {
       if (!identical(engine, _engine)) return false;
-      if (!_oneboxAttempted.add(url)) continue;
+      if (!_recordAttempted(_oneboxAttempted, url, oneboxAttemptedLimit)) {
+        continue;
+      }
       final html = await service.fetchOneboxPreview(url);
       if (html == null) continue;
       try {
@@ -291,7 +474,13 @@ class DiscourseCookService {
     // 行内：分批
     if (!identical(engine, _engine)) return false;
     final pendingInline = targets.inlineUrls
-        .where(_inlineOneboxAttempted.add)
+        .where(
+          (url) => _recordAttempted(
+            _inlineOneboxAttempted,
+            url,
+            inlineOneboxAttemptedLimit,
+          ),
+        )
         .toList();
     for (var i = 0; i < pendingInline.length; i += 10) {
       if (!identical(engine, _engine)) return false;

@@ -118,6 +118,10 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
   Offset _pointer = Offset.zero;
   Offset _verticalDown = Offset.zero;
   Duration _lastHapticTime = Duration.zero;
+  int? _activePointer;
+  PointerDeviceKind? _scrubPointerKind;
+  Duration? _lastScrubTime;
+  Duration? _scrubUpTime;
 
   /// 逐楼触觉的最小间隔：快速划动时不连成持续震动
   static const Duration _hapticInterval = Duration(milliseconds: 35);
@@ -171,10 +175,8 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
 
   // ===== 长按菜单 =====
 
-  void _handleLongPressStart(
-    LongPressStartDetails details,
-    AppPreferences prefs,
-  ) {
+  void _handleLongPressStart(LongPressStartDetails details) {
+    final prefs = ref.read(preferencesProvider);
     if (!prefs.progressGestureLongPressEnabled) return;
     final actions = prefs.progressGestureMenuActions;
     if (actions.isEmpty) return;
@@ -193,16 +195,19 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
         }(),
     ];
 
-    // 圆心钉在手指正上方的栏顶边；扇形窗口按圆心到屏幕两侧的余量求解
+    // 圆心钉在手指正上方的栏顶边；扇形窗口按圆心到屏幕两侧的余量求解。
+    // 回调中只做瞬时快照读取，避免给本 State 注册全量 MediaQuery 依赖。
     final anchorX = details.globalPosition.dx.clamp(rect.left, rect.right);
-    final mq = MediaQuery.of(context);
+    final media = context.getInheritedWidgetOfExactType<MediaQuery>()?.data;
+    final screenSize = media?.size ?? MediaQuery.sizeOf(context);
+    final safePadding = media?.padding ?? MediaQuery.paddingOf(context);
     final (:radius, :sweepStart, :sweepEnd) = solveRadialFanWindow(
       itemCount: items.length,
       anchorX: anchorX,
-      screenWidth: mq.size.width,
+      screenWidth: screenSize.width,
       anchorY: rect.top,
-      screenHeight: mq.size.height,
-      safePadding: mq.padding,
+      screenHeight: screenSize.height,
+      safePadding: safePadding,
     );
     _menuSession.open(
       context: context,
@@ -277,7 +282,12 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
     _anchorExpansion = expansion;
   }
 
-  void _startScrub(Offset origin, Axis axis) {
+  void _startScrub(
+    Offset origin,
+    Axis axis, {
+    Duration? timeStamp,
+    PointerDeviceKind? kind,
+  }) {
     final rect = _globalRect();
     if (rect == null || widget.totalCount <= 1 || _scrubAxis != null) return;
     _anchorTrack();
@@ -285,6 +295,9 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
     _barRect = rect;
     _scrubOrigin = _pointer = origin;
     _scrubAxis = axis;
+    _scrubPointerKind = kind ?? _scrubPointerKind;
+    _lastScrubTime = timeStamp;
+    _scrubUpTime = null;
     _scrubStartIndex = widget.streamIndexListenable.value.clamp(
       1,
       widget.totalCount,
@@ -294,6 +307,7 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
       totalCount: widget.totalCount,
       surfaceWidth: _railWidth(rect),
       startX: origin.dx - rect.left - _railInsets.left,
+      startTime: timeStamp,
     );
     _scrubTarget = _excerptIndex = _tracker!.index;
     _lastHapticTime = Duration.zero;
@@ -326,11 +340,13 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
       return;
     }
     _pointer = details.globalPosition;
+    _lastScrubTime = details.sourceTimeStamp ?? _lastScrubTime;
     final oldScale = tracker.scale;
     final previousX = tracker.thumbX;
     tracker.update(
       _pointer.dx - rect.left - _railInsets.left,
       _scrubOrigin.dy - _pointer.dy,
+      timeStamp: details.sourceTimeStamp,
     );
     if (!_reduceMotion && tracker.scale == oldScale) {
       _thumbMotion.moveBy(tracker.thumbX - previousX);
@@ -364,6 +380,13 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
   void _handleScrubEnd(DragEndDetails details) {
     final tracker = _tracker;
     if (_scrubAxis == null || tracker == null) return;
+    final releaseTime = _scrubUpTime ?? _lastScrubTime;
+    if (_scrubPointerKind == PointerDeviceKind.touch &&
+        releaseTime != null &&
+        tracker.settleRelease(releaseTime)) {
+      _scrubTarget = tracker.index;
+      _scrubEntry?.markNeedsBuild();
+    }
     final target = _scrubTarget;
     final start = _scrubStartIndex;
     _removeScrubOverlay();
@@ -379,6 +402,10 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
     if (_scrubAxis == null) return;
     _anchorTrack();
     _scrubAxis = null;
+    _activePointer = null;
+    _scrubPointerKind = null;
+    _lastScrubTime = null;
+    _scrubUpTime = null;
     _excerptTimer?.cancel();
     _excerptTimer = null;
     _scrubSource?.removeListener(_refreshScrubOverlay);
@@ -430,7 +457,7 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
 
   // ===== 上滑 =====
 
-  void _handleSwipeStart(DragStartDetails details, AppPreferences prefs) {
+  void _handleSwipeStart(DragStartDetails details) {
     final rect = _globalRect();
     if (rect != null &&
         TopicScrubTracker.canZoom(widget.totalCount, _railWidth(rect)) &&
@@ -439,7 +466,12 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
         details.globalPosition.dy < _verticalDown.dy &&
         (_verticalDown.dy <= rect.top + _kTopEdgeHitHeight ||
             _nearHandle(rect, _verticalDown))) {
-      _startScrub(_verticalDown, Axis.vertical);
+      _startScrub(
+        _verticalDown,
+        Axis.vertical,
+        timeStamp: details.sourceTimeStamp,
+        kind: details.kind,
+      );
       _handleScrubUpdate(
         DragUpdateDetails(
           globalPosition: details.globalPosition,
@@ -448,7 +480,7 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
       );
       return;
     }
-    final action = prefs.progressGestureSwipeUp;
+    final action = ref.read(preferencesProvider).progressGestureSwipeUp;
     if (action == ProgressGestureAction.none) return;
     _swipeStart = details.globalPosition;
     _swipeCurrent = details.globalPosition;
@@ -506,13 +538,17 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
 
   @override
   Widget build(BuildContext context) {
-    final prefs = ref.watch(preferencesProvider);
+    final enabled = ref.watch(
+      preferencesProvider.select((p) => p.progressGesturesEnabled),
+    );
 
-    final mq = MediaQuery.of(context);
-    _reduceMotion = mq.disableAnimations || mq.reduceMotion;
-    _screenWidth = mq.size.width;
-    _edgeLeft = math.max(mq.systemGestureInsets.left, _kEdgeGuardMin);
-    _edgeRight = math.max(mq.systemGestureInsets.right, _kEdgeGuardMin);
+    _reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.reduceMotionOf(context);
+    _screenWidth = MediaQuery.sizeOf(context).width;
+    final systemGestureInsets = MediaQuery.systemGestureInsetsOf(context);
+    _edgeLeft = math.max(systemGestureInsets.left, _kEdgeGuardMin);
+    _edgeRight = math.max(systemGestureInsets.right, _kEdgeGuardMin);
     _floating = TopicBottomBarMetrics.isFloating(context);
     final corner = _floating
         ? context.shapes.resolve(TopicBottomBarMetrics.floatingRadius) +
@@ -523,7 +559,6 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
       left: math.max(corner, _edgeLeft + 4),
       right: math.max(corner, _edgeRight + 4),
     );
-    final enabled = prefs.progressGesturesEnabled;
     Widget readingLine(TopicFloatingBarEdge? edge) => TopicProgressLine(
       streamIndexListenable: widget.streamIndexListenable,
       readingPositionListenable: widget.readingPositionListenable,
@@ -559,9 +594,32 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
     if (!enabled) return surface;
 
     // 手写识别器须沿用设备阈值，否则小幅拖动会先被外层分页或返回接管。
-    final gestureSettings = mq.gestureSettings;
+    final gestureSettings = MediaQuery.gestureSettingsOf(context);
     return Listener(
-      onPointerCancel: (_) {
+      onPointerDown: (event) {
+        if (_scrubAxis == null && _activePointer == null) {
+          _activePointer = event.pointer;
+          _scrubPointerKind = event.kind;
+          _scrubUpTime = null;
+        }
+      },
+      onPointerUp: (event) {
+        if (event.pointer != _activePointer) return;
+        if (_scrubAxis == null) {
+          _activePointer = null;
+          _scrubPointerKind = null;
+          _scrubUpTime = null;
+        } else {
+          _scrubPointerKind ??= event.kind;
+          _scrubUpTime = event.timeStamp;
+        }
+      },
+      onPointerCancel: (event) {
+        if (event.pointer == _activePointer) {
+          _activePointer = null;
+          _scrubPointerKind = null;
+          _scrubUpTime = null;
+        }
         if (_tracker != null) _removeScrubOverlay();
         _removeSwipeOverlay();
       },
@@ -573,8 +631,7 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
                 () => LongPressGestureRecognizer(duration: _longPressTimeout),
                 (instance) {
                   instance.gestureSettings = gestureSettings;
-                  instance.onLongPressStart = (d) =>
-                      _handleLongPressStart(d, prefs);
+                  instance.onLongPressStart = _handleLongPressStart;
                   instance.onLongPressMoveUpdate = (d) =>
                       _menuSession.updatePointer(d.globalPosition);
                   instance.onLongPressEnd = (_) =>
@@ -592,8 +649,12 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
                   (instance) {
                     instance.gestureSettings = gestureSettings;
                     instance.dragStartBehavior = DragStartBehavior.down;
-                    instance.onStart = (d) =>
-                        _startScrub(d.globalPosition, Axis.horizontal);
+                    instance.onStart = (d) => _startScrub(
+                      d.globalPosition,
+                      Axis.horizontal,
+                      timeStamp: d.sourceTimeStamp,
+                      kind: d.kind,
+                    );
                     instance.onUpdate = _handleScrubUpdate;
                     instance.onEnd = _handleScrubEnd;
                     instance.onCancel = () {
@@ -607,7 +668,7 @@ class _TopicBarGesturesState extends ConsumerState<TopicBarGestures>
               >(() => VerticalDragGestureRecognizer(), (instance) {
                 instance.gestureSettings = gestureSettings;
                 instance.onDown = (d) => _verticalDown = d.globalPosition;
-                instance.onStart = (d) => _handleSwipeStart(d, prefs);
+                instance.onStart = _handleSwipeStart;
                 instance.onUpdate = (d) => _scrubAxis == Axis.vertical
                     ? _handleScrubUpdate(d)
                     : _handleSwipeUpdate(d);
@@ -683,7 +744,7 @@ class _SwipePreviewOverlay extends StatelessWidget {
         ? theme.colorScheme.primary.withValues(alpha: 0.4)
         : Colors.black.withValues(alpha: 0.12);
 
-    final screenSize = MediaQuery.of(context).size;
+    final screenSize = MediaQuery.sizeOf(context);
     final clampedX = pillCenter.dx.clamp(60.0, screenSize.width - 60.0);
     final clampedY = pillCenter.dy.clamp(40.0, screenSize.height - 40.0);
 

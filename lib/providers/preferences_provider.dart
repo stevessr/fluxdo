@@ -5,12 +5,18 @@ import 'dart:io';
 import '../modules/mini_apps/mini_app_engine.dart';
 
 import 'package:collection/collection.dart';
-import 'package:common_ui/common_ui.dart' show GlassEffectLevel;
+import 'package:common_ui/common_ui.dart'
+    show
+        GlassEffectLevel,
+        PageTransitionStyle,
+        PredictiveBackCoordinator,
+        PredictiveBackMode;
 import 'package:flutter/services.dart';
 // ignore: depend_on_referenced_packages
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/content_display_style.dart';
 import '../models/ocr_engine_preference.dart';
 import '../models/topic_card_style.dart';
 import '../models/translation_engine.dart';
@@ -140,6 +146,9 @@ class AppPreferences {
   final bool displayPanguSpacing;
   final bool anonymousShare;
   final bool longPressPreview;
+
+  /// 首页内嵌与全局悬浮球共用同一份稍后阅读清单。
+  final bool readLaterInFeed;
   final bool openExternalLinksInAppBrowser;
 
   /// 内容字体缩放比例，范围 0.8 ~ 1.4，默认 1.0
@@ -179,16 +188,30 @@ class AppPreferences {
   /// 设置 → 内容过滤，不会因此不可达。
   final bool showFilterHint;
 
+  List<String>? _normalizedFilterKeywords;
+  Set<String>? _normalizedBlockedUsernames;
+
+  static List<String> _buildNormalizedFilterKeywords(List<String> keywords) {
+    if (keywords.isEmpty) return const <String>[];
+    return List<String>.unmodifiable(
+      keywords
+          .map((keyword) => keyword.trim().toLowerCase())
+          .where((keyword) => keyword.isNotEmpty),
+    );
+  }
+
+  static Set<String> _buildNormalizedBlockedUsernames(List<String> usernames) {
+    if (usernames.isEmpty) return const <String>{};
+    return BlockedUserFilter.normalizedUsernames(usernames);
+  }
+
   /// 话题关键词过滤的归一化形式（lowercase），匹配时使用
-  late final List<String> normalizedFilterKeywords = List.unmodifiable(
-    topicFilterKeywords
-        .map((keyword) => keyword.trim().toLowerCase())
-        .where((keyword) => keyword.isNotEmpty),
-  );
+  List<String> get normalizedFilterKeywords => _normalizedFilterKeywords ??=
+      _buildNormalizedFilterKeywords(topicFilterKeywords);
 
   /// 本地内容屏蔽用户名的归一化集合，匹配时使用。
-  late final Set<String> normalizedBlockedUsernames =
-      BlockedUserFilter.normalizedUsernames(blockedUsernames);
+  Set<String> get normalizedBlockedUsernames => _normalizedBlockedUsernames ??=
+      _buildNormalizedBlockedUsernames(blockedUsernames);
 
   /// 崩溃日志上报（仅 Android）
   final bool crashlytics;
@@ -205,6 +228,12 @@ class AppPreferences {
 
   /// 全屏侧滑返回(页面任意位置右滑,默认仅屏幕左缘)
   final bool fullscreenSwipeBack;
+
+  /// 页面转场动画风格
+  final PageTransitionStyle pageTransitionStyle;
+
+  /// Android 预测式返回模式（原生卡片 / 跟随当前转场 / 关闭）
+  final PredictiveBackMode predictiveBackMode;
 
   /// Android 首页单次返回直接退出；关闭时需在 2 秒内返回两次
   final bool exitOnSingleBack;
@@ -286,6 +315,9 @@ class AppPreferences {
   /// 小尾巴动画 SVG 自适应帧率
   final bool adaptiveSignatureFrameRate;
 
+  /// 帖子与签名中的动画 SVG 原位自动播放（滚动时自动冻结让路）
+  final bool autoPlayAnimatedSvg;
+
   /// Boost 弹幕化（默认关闭）
   final bool boostDanmaku;
 
@@ -366,6 +398,9 @@ class AppPreferences {
   /// 话题卡片自定义样式（元信息字段开关 / 头像布局 / 动态头像）
   final TopicCardStyle topicCardStyle;
 
+  /// 帖子正文内容展示样式（表格风格、列宽模式等可扩展项）
+  final ContentDisplayStyle contentDisplayStyle;
+
   /// 表情风格:[EmojiHandler.followSite] 或 [EmojiHandler.selectableSets] 之一
   final String emojiStyle;
 
@@ -380,6 +415,7 @@ class AppPreferences {
     required this.displayPanguSpacing,
     required this.anonymousShare,
     required this.longPressPreview,
+    this.readLaterInFeed = false,
     required this.openExternalLinksInAppBrowser,
     required this.contentFontScale,
     required this.shareImageThemeIndex,
@@ -396,6 +432,8 @@ class AppPreferences {
     required this.renderGlesBackend,
     required this.portraitLock,
     required this.fullscreenSwipeBack,
+    this.pageTransitionStyle = PageTransitionStyle.slideParallax,
+    this.predictiveBackMode = PredictiveBackMode.nativeCard,
     required this.exitOnSingleBack,
     required this.hideBarOnScroll,
     required this.clearCacheOnExit,
@@ -420,6 +458,7 @@ class AppPreferences {
     this.showSignatures = false,
     this.emojiRenderStyle = EmojiRenderStyle.normal,
     this.adaptiveSignatureFrameRate = true,
+    this.autoPlayAnimatedSvg = true,
     this.boostDanmaku = false,
     this.showSuggestedTopics = true,
     this.openTopicsInTabsByDefault = false,
@@ -446,6 +485,7 @@ class AppPreferences {
     this.editorToolbarTools = kDefaultSourceVisibleTools,
     this.richToolbarTools = kDefaultRichVisibleTools,
     this.topicCardStyle = TopicCardStyle.defaults,
+    this.contentDisplayStyle = ContentDisplayStyle.defaults,
     this.emojiStyle = EmojiHandler.defaultPreference,
     this.imageDirectTextSelect = true,
     this.ocrEngine = OcrEnginePreference.system,
@@ -456,6 +496,7 @@ class AppPreferences {
     bool? displayPanguSpacing,
     bool? anonymousShare,
     bool? longPressPreview,
+    bool? readLaterInFeed,
     bool? openExternalLinksInAppBrowser,
     double? contentFontScale,
     int? shareImageThemeIndex,
@@ -472,6 +513,8 @@ class AppPreferences {
     bool? renderGlesBackend,
     bool? portraitLock,
     bool? fullscreenSwipeBack,
+    PageTransitionStyle? pageTransitionStyle,
+    PredictiveBackMode? predictiveBackMode,
     bool? exitOnSingleBack,
     bool? hideBarOnScroll,
     bool? clearCacheOnExit,
@@ -496,6 +539,7 @@ class AppPreferences {
     bool? showSignatures,
     EmojiRenderStyle? emojiRenderStyle,
     bool? adaptiveSignatureFrameRate,
+    bool? autoPlayAnimatedSvg,
     bool? boostDanmaku,
     bool? showSuggestedTopics,
     bool? openTopicsInTabsByDefault,
@@ -522,15 +566,17 @@ class AppPreferences {
     List<String>? editorToolbarTools,
     List<String>? richToolbarTools,
     TopicCardStyle? topicCardStyle,
+    ContentDisplayStyle? contentDisplayStyle,
     String? emojiStyle,
     bool? imageDirectTextSelect,
     OcrEnginePreference? ocrEngine,
   }) {
-    return AppPreferences(
+    final next = AppPreferences(
       autoPanguSpacing: autoPanguSpacing ?? this.autoPanguSpacing,
       displayPanguSpacing: displayPanguSpacing ?? this.displayPanguSpacing,
       anonymousShare: anonymousShare ?? this.anonymousShare,
       longPressPreview: longPressPreview ?? this.longPressPreview,
+      readLaterInFeed: readLaterInFeed ?? this.readLaterInFeed,
       openExternalLinksInAppBrowser:
           openExternalLinksInAppBrowser ?? this.openExternalLinksInAppBrowser,
       contentFontScale: contentFontScale ?? this.contentFontScale,
@@ -549,6 +595,8 @@ class AppPreferences {
       renderGlesBackend: renderGlesBackend ?? this.renderGlesBackend,
       portraitLock: portraitLock ?? this.portraitLock,
       fullscreenSwipeBack: fullscreenSwipeBack ?? this.fullscreenSwipeBack,
+      pageTransitionStyle: pageTransitionStyle ?? this.pageTransitionStyle,
+      predictiveBackMode: predictiveBackMode ?? this.predictiveBackMode,
       exitOnSingleBack: exitOnSingleBack ?? this.exitOnSingleBack,
       hideBarOnScroll: hideBarOnScroll ?? this.hideBarOnScroll,
       clearCacheOnExit: clearCacheOnExit ?? this.clearCacheOnExit,
@@ -587,6 +635,7 @@ class AppPreferences {
       emojiRenderStyle: emojiRenderStyle ?? this.emojiRenderStyle,
       adaptiveSignatureFrameRate:
           adaptiveSignatureFrameRate ?? this.adaptiveSignatureFrameRate,
+      autoPlayAnimatedSvg: autoPlayAnimatedSvg ?? this.autoPlayAnimatedSvg,
       boostDanmaku: boostDanmaku ?? this.boostDanmaku,
       showSuggestedTopics: showSuggestedTopics ?? this.showSuggestedTopics,
       openTopicsInTabsByDefault:
@@ -623,11 +672,52 @@ class AppPreferences {
       editorToolbarTools: editorToolbarTools ?? this.editorToolbarTools,
       richToolbarTools: richToolbarTools ?? this.richToolbarTools,
       topicCardStyle: topicCardStyle ?? this.topicCardStyle,
+      contentDisplayStyle: contentDisplayStyle ?? this.contentDisplayStyle,
       emojiStyle: emojiStyle ?? this.emojiStyle,
       imageDirectTextSelect:
           imageDirectTextSelect ?? this.imageDirectTextSelect,
       ocrEngine: ocrEngine ?? this.ocrEngine,
     );
+
+    // 原始过滤词/屏蔽名单未变（或归一化内容一致）时复用上一份不可变集合引用，
+    // 防止修改无关偏好导致 `.select((p) => p.normalizedBlockedUsernames)` 等热路径误触发重建。
+    if (topicFilterKeywords == null ||
+        identical(topicFilterKeywords, this.topicFilterKeywords) ||
+        const ListEquality<String>().equals(
+          topicFilterKeywords,
+          this.topicFilterKeywords,
+        )) {
+      next._normalizedFilterKeywords = normalizedFilterKeywords;
+    } else {
+      final nextNormalized = _buildNormalizedFilterKeywords(
+        topicFilterKeywords,
+      );
+      final prevNormalized = normalizedFilterKeywords;
+      next._normalizedFilterKeywords =
+          const ListEquality<String>().equals(nextNormalized, prevNormalized)
+          ? prevNormalized
+          : nextNormalized;
+    }
+
+    if (blockedUsernames == null ||
+        identical(blockedUsernames, this.blockedUsernames) ||
+        const ListEquality<String>().equals(
+          blockedUsernames,
+          this.blockedUsernames,
+        )) {
+      next._normalizedBlockedUsernames = normalizedBlockedUsernames;
+    } else {
+      final nextNormalized = _buildNormalizedBlockedUsernames(
+        blockedUsernames,
+      );
+      final prevNormalized = normalizedBlockedUsernames;
+      next._normalizedBlockedUsernames =
+          const SetEquality<String>().equals(nextNormalized, prevNormalized)
+          ? prevNormalized
+          : nextNormalized;
+    }
+
+    return next;
   }
 }
 
@@ -636,6 +726,7 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   static const String _displayPanguSpacingKey = 'pref_display_pangu_spacing';
   static const String _anonymousShareKey = 'pref_anonymous_share';
   static const String _longPressPreviewKey = 'pref_long_press_preview';
+  static const String _readLaterInFeedKey = 'pref_read_later_in_feed';
   static const String _openExternalLinksInAppBrowserKey =
       'pref_open_external_links_in_app_browser';
   static const String _contentFontScaleKey = 'pref_content_font_scale';
@@ -659,6 +750,8 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   static const String _renderGlesBackendKey = 'renderer_gles';
   static const String _portraitLockKey = 'pref_portrait_lock';
   static const String _fullscreenSwipeBackKey = 'pref_fullscreen_swipe_back';
+  static const String _pageTransitionStyleKey = 'pref_page_transition_style';
+  static const String _predictiveBackModeKey = 'pref_predictive_back_mode';
   static const String _exitOnSingleBackKey = 'pref_exit_on_single_back';
   static const String _hideBarOnScrollKey = 'pref_hide_bar_on_scroll';
   static const String _clearCacheOnExitKey = 'pref_clear_cache_on_exit';
@@ -692,6 +785,7 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   static const String _emojiRenderStyleKey = 'pref_emoji_render_style';
   static const String _adaptiveSignatureFrameRateKey =
       'pref_adaptive_signature_frame_rate';
+  static const String _autoPlayAnimatedSvgKey = 'pref_auto_play_animated_svg';
   static const String _boostDanmakuKey = 'pref_boost_danmaku';
   static const String _showSuggestedTopicsKey = 'pref_show_suggested_topics';
   static const String _openTopicsInTabsByDefaultKey =
@@ -725,6 +819,7 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   static const String _editorToolbarToolsKey = 'pref_editor_toolbar_tools';
   static const String _richToolbarToolsKey = 'pref_rich_toolbar_tools';
   static const String _topicCardStyleKey = 'pref_topic_card_style';
+  static const String _contentDisplayStyleKey = 'pref_content_display_style';
   static const String _emojiStyleKey = 'pref_emoji_style';
   static const String _imageDirectTextSelectKey =
       'pref_image_direct_text_select';
@@ -741,6 +836,7 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
           displayPanguSpacing: _prefs.getBool(_displayPanguSpacingKey) ?? false,
           anonymousShare: _prefs.getBool(_anonymousShareKey) ?? false,
           longPressPreview: _prefs.getBool(_longPressPreviewKey) ?? true,
+          readLaterInFeed: _prefs.getBool(_readLaterInFeedKey) ?? false,
           openExternalLinksInAppBrowser:
               _prefs.getBool(_openExternalLinksInAppBrowserKey) ?? false,
           contentFontScale: _prefs.getDouble(_contentFontScaleKey) ?? 1.0,
@@ -764,6 +860,12 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
           renderGlesBackend: _prefs.getBool(_renderGlesBackendKey) ?? false,
           portraitLock: _prefs.getBool(_portraitLockKey) ?? false,
           fullscreenSwipeBack: _prefs.getBool(_fullscreenSwipeBackKey) ?? false,
+          pageTransitionStyle: PageTransitionStyle.fromStorage(
+            _prefs.getString(_pageTransitionStyleKey),
+          ),
+          predictiveBackMode: PredictiveBackMode.fromStorage(
+            _prefs.getString(_predictiveBackModeKey),
+          ),
           exitOnSingleBack: _prefs.getBool(_exitOnSingleBackKey) ?? false,
           hideBarOnScroll: _prefs.getBool(_hideBarOnScrollKey) ?? true,
           clearCacheOnExit: _prefs.getBool(_clearCacheOnExitKey) ?? false,
@@ -805,6 +907,8 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
           ),
           adaptiveSignatureFrameRate:
               _prefs.getBool(_adaptiveSignatureFrameRateKey) ?? true,
+          autoPlayAnimatedSvg:
+              _prefs.getBool(_autoPlayAnimatedSvgKey) ?? true,
           boostDanmaku: _prefs.getBool(_boostDanmakuKey) ?? false,
           showSuggestedTopics: _prefs.getBool(_showSuggestedTopicsKey) ?? true,
           openTopicsInTabsByDefault:
@@ -866,6 +970,9 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
           topicCardStyle: TopicCardStyle.fromJsonString(
             _prefs.getString(_topicCardStyleKey),
           ),
+          contentDisplayStyle: ContentDisplayStyle.fromJsonString(
+            _prefs.getString(_contentDisplayStyleKey),
+          ),
           emojiStyle:
               _prefs.getString(_emojiStyleKey) ??
               EmojiHandler.defaultPreference,
@@ -879,6 +986,8 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
       _prefs.setString(_translationEngineKey, state.translationEngine.name);
     }
     isPortraitLocked = state.portraitLock;
+    PredictiveBackCoordinator.instance.enabled =
+        state.predictiveBackMode.isEnabled;
     TopicCardStyleScope.current = state.topicCardStyle;
     EmojiHandler.setPreference(state.emojiStyle);
     CfChallengeService().autoVerifyEnabled = state.autoCfChallenge;
@@ -911,6 +1020,12 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   Future<void> setLongPressPreview(bool enabled) async {
     state = state.copyWith(longPressPreview: enabled);
     await _prefs.setBool(_longPressPreviewKey, enabled);
+  }
+
+  Future<void> setReadLaterInFeed(bool enabled) async {
+    if (state.readLaterInFeed == enabled) return;
+    state = state.copyWith(readLaterInFeed: enabled);
+    await _prefs.setBool(_readLaterInFeedKey, enabled);
   }
 
   Future<void> setOpenExternalLinksInAppBrowser(bool enabled) async {
@@ -1035,6 +1150,19 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   Future<void> setFullscreenSwipeBack(bool enabled) async {
     state = state.copyWith(fullscreenSwipeBack: enabled);
     await _prefs.setBool(_fullscreenSwipeBackKey, enabled);
+  }
+
+  Future<void> setPageTransitionStyle(PageTransitionStyle style) async {
+    if (state.pageTransitionStyle == style) return;
+    state = state.copyWith(pageTransitionStyle: style);
+    await _prefs.setString(_pageTransitionStyleKey, style.name);
+  }
+
+  Future<void> setPredictiveBackMode(PredictiveBackMode mode) async {
+    if (state.predictiveBackMode == mode) return;
+    state = state.copyWith(predictiveBackMode: mode);
+    PredictiveBackCoordinator.instance.enabled = mode.isEnabled;
+    await _prefs.setString(_predictiveBackModeKey, mode.name);
   }
 
   Future<void> setExitOnSingleBack(bool enabled) async {
@@ -1191,6 +1319,12 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
     await _prefs.setString(_emojiRenderStyleKey, style.name);
   }
 
+  Future<void> setContentDisplayStyle(ContentDisplayStyle style) async {
+    if (state.contentDisplayStyle == style) return;
+    state = state.copyWith(contentDisplayStyle: style);
+    await _prefs.setString(_contentDisplayStyleKey, style.toJsonString());
+  }
+
   /// 切换表情风格。emoji 地址在取图时按 [EmojiHandler.displaySet] 拼接/
   /// 改写,新建的组件立即用新风格;话题卡排版里缓存着标题 emoji 地址,
   /// 清掉重排。已在屏的正文随重建刷新。
@@ -1210,6 +1344,11 @@ class PreferencesNotifier extends StateNotifier<AppPreferences> {
   Future<void> setAdaptiveSignatureFrameRate(bool enabled) async {
     state = state.copyWith(adaptiveSignatureFrameRate: enabled);
     await _prefs.setBool(_adaptiveSignatureFrameRateKey, enabled);
+  }
+
+  Future<void> setAutoPlayAnimatedSvg(bool enabled) async {
+    state = state.copyWith(autoPlayAnimatedSvg: enabled);
+    await _prefs.setBool(_autoPlayAnimatedSvgKey, enabled);
   }
 
   Future<void> setBoostDanmaku(bool enabled) async {

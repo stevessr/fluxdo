@@ -138,14 +138,10 @@
   "post_replyToTopic": "Reply to topic",
   "post_replyAsNewTopic": "Reply as linked Topic",
   "post_replyAsNewPrivateMessage": "Reply as new message to the same recipients",
-  "post_continueDiscussion": "Continuing the discussion from {postLink}:",
-  "@post_continueDiscussion": {
-    "placeholders": {
-      "postLink": {
-        "type": "String"
-      }
-    }
-  },
+  "post_switchReplyType": "Switch reply type",
+  "post_replyAsLinkedTopic": "Reply as linked topic",
+  "post_replyAsLinkedTopicHint": "Create a new topic that links back here",
+  "post_continueDiscussion": "Continuing the discussion from {link}:",
   "post_replyToUser": "Reply to @{username}",
   "post_returningUserNotice": "Welcome back {username} — their last post was {timeText}.",
   "pm_recipientHint": "Search users or groups",

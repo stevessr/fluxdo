@@ -4,6 +4,13 @@ import 'dart:ui' as ui show lerpDouble;
 
 import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart'
+    show
+        BoxHitTestResult,
+        ClipRectLayer,
+        LayerHandle,
+        PaintingContext,
+        RenderProxyBox;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/physics.dart' show SpringDescription, SpringSimulation;
 import 'package:app_icons/app_icons.dart';
@@ -45,6 +52,8 @@ import '../widgets/common/paged_list_footer.dart';
 import '../navigation/nav_action_bus.dart';
 import '../providers/app_state_refresher.dart';
 import '../providers/preferences_provider.dart';
+import '../providers/read_later_provider.dart';
+import '../widgets/read_later/read_later_feed_entry.dart';
 import '../utils/load_more_coordinator.dart';
 import '../utils/async_presentation_cache.dart';
 import '../utils/motion_springs.dart';
@@ -96,8 +105,8 @@ final fabRefreshSignalProvider =
 /// 🔕(条件)·搜索落位·🔔）。可折叠段三段式：搜索胶囊行 48（折叠时
 /// 胶囊 Rect.lerp 连续 morph 缩进常驻行右簇的落位格 —— 头部内
 /// "一镜到底"）→ 分类 chips 行 40 → 条件标签行 36。
-const _toolbarRowHeight = 48.0;
-const _capsuleRowHeight = 48.0;
+const _toolbarRowHeight = SearchCapsule.rowHeight;
+const _capsuleRowHeight = SearchCapsule.rowHeight;
 const _navRowHeight = 40.0;
 const _tagsRowHeight = 36.0;
 
@@ -709,6 +718,7 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
   (int?, String?)? _lastExternalSelection;
 
   late final _HeaderCollapseController _headerController;
+  final _searchTransition = ProxyAnimation(kAlwaysDismissedAnimation);
   bool _invalidateScheduled = false;
   Timer? _pointerScrollIdleTimer;
   bool _pointerScrolling = false;
@@ -730,6 +740,8 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
   /// 各 tab 列表的滚动控制器。页面持有：snap 通过驱动当前列表实现
   /// 头部+内容一体回弹。
   final Map<int?, ScrollController> _listControllers = {};
+  final List<ScrollController> _pendingDisposeControllers = [];
+  bool _pendingDisposeScheduled = false;
 
   /// 不变量收口：胶囊折叠（跨 tab 粘滞）时，列表任何一次 attach 都
   /// 必须从 ≥capsuleOffset 起步 —— 否则"胶囊折叠 + 列表贴顶"= 头部
@@ -812,11 +824,14 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
 
   @override
   void dispose() {
+    _searchTransition.parent = null;
     _headerController.dispose();
     _pointerScrollIdleTimer?.cancel();
     for (final controller in _listControllers.values) {
       controller.dispose();
     }
+    _listControllers.clear();
+    _flushPendingDisposeControllers();
     _tabController.removeListener(_handleTabChange);
     _tabController.dispose();
     if (PlatformUtils.isDesktop) {
@@ -872,10 +887,54 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
     ref.read(activeSidebarCategoryIdProvider.notifier).state = categoryId;
   }
 
+  /// 移除已不在当前分类列表中的 tab 滚动控制器并安全释放。
+  ///
+  /// 本方法在 build 期经由 [_syncTabsIfNeeded] 调用：尚未卸载的旧列表仍可能
+  /// 附着在控制器上，因此仅立即释放无 client 的控制器，有 client 的延后到本帧
+  /// 结束（旧子树 unmount 并 detach 之后）统一 dispose。
+  void _pruneRemovedListControllers(List<int> pinnedIds) {
+    if (_listControllers.isEmpty) return;
+    final activeIds = pinnedIds.isEmpty ? const <int>{} : pinnedIds.toSet();
+    List<int?>? removedKeys;
+    for (final categoryId in _listControllers.keys) {
+      if (categoryId != null && !activeIds.contains(categoryId)) {
+        (removedKeys ??= <int?>[]).add(categoryId);
+      }
+    }
+    if (removedKeys == null) return;
+
+    for (final categoryId in removedKeys) {
+      final controller = _listControllers.remove(categoryId);
+      if (controller == null) continue;
+      if (!controller.hasClients) {
+        controller.dispose();
+      } else {
+        _pendingDisposeControllers.add(controller);
+      }
+    }
+    if (_pendingDisposeControllers.isNotEmpty && !_pendingDisposeScheduled) {
+      _pendingDisposeScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _pendingDisposeScheduled = false;
+        _flushPendingDisposeControllers();
+      });
+    }
+  }
+
+  void _flushPendingDisposeControllers() {
+    if (_pendingDisposeControllers.isEmpty) return;
+    final toDispose = List<ScrollController>.of(_pendingDisposeControllers);
+    _pendingDisposeControllers.clear();
+    for (final controller in toDispose) {
+      controller.dispose();
+    }
+  }
+
   /// 检测 pinnedCategories 变化，重建 TabController
   void _syncTabsIfNeeded(List<int> pinnedIds) {
     final desiredLength = 1 + pinnedIds.length;
     _visiblePinnedIds = pinnedIds;
+    _pruneRemovedListControllers(pinnedIds);
     if (desiredLength == _tabLength) return;
 
     final oldIndex = _tabController.index;
@@ -1077,7 +1136,7 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
       });
     }
 
-    final topPadding = MediaQuery.of(context).padding.top;
+    final topPadding = MediaQuery.paddingOf(context).top;
     final isLoggedIn = ref.watch(currentUserProvider).value != null;
     final savedPinnedIds = ref.watch(pinnedCategoriesProvider);
     final allPinnedIds = <int>[
@@ -1237,6 +1296,7 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
                   statusBarHeight: topPadding,
                   toolbarChild: _buildToolbar(isLoggedIn, filterMenu),
                   onSearchTap: _openSearch,
+                  searchProgress: _searchTransition,
                   bellVisible:
                       isLoggedIn && !Responsive.showNavigationRail(context),
                   flightLabel: _ChipFlightLabel(
@@ -1323,7 +1383,7 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
     );
   }
 
-  void _openSearch() {
+  Future<void> _openSearch(SearchCapsuleOrigin origin) async {
     final pinnedIds = _visiblePinnedIds;
     final categoryMap = ref.read(categoryMapProvider).value;
     final currentCategory = _getCurrentCategory(pinnedIds, categoryMap);
@@ -1340,29 +1400,17 @@ class _TopicsPageState extends ConsumerState<TopicsPage>
         parentCategorySlug: parentSlug,
       );
     }
-    // fade 路由：全局 Cupertino 滑动转场会带着整页横移，毁掉胶囊 →
-    // 搜索框的 Hero morph（一镜到底）;搜索页单独用淡入配合 Hero 飞行
-    Navigator.push(
+    final route = SearchCapsuleRoute(
       context,
-      InteractionPageRouteBuilder(
-        transitionDuration: const Duration(milliseconds: 320),
-        reverseTransitionDuration: const Duration(milliseconds: 280),
-        pageBuilder: (_, _, _) =>
-            SearchPage(initialFilter: filter, heroCapsule: true),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-            buildPredictiveBackPageTransitions(
-              context,
-              animation,
-              secondaryAnimation,
-              child,
-              // 搜索胶囊靠 Hero 一镜到底,滑出会毁掉 morph,故用 fade;
-              // 认领手势是 Hero 跟手飞行的前提(两端已置
-              // transitionOnUserGestures)。手势期与按钮返回同一 fade。
-              transitionBuilder: (_, animation, _, child) =>
-                  FadeTransition(opacity: animation, child: child),
-            ),
-      ),
+      origin: origin,
+      initialFilter: filter,
     );
+    Navigator.push(context, route);
+    _searchTransition.parent = route.progress;
+    await route.completed;
+    if (mounted && identical(_searchTransition.parent, route.progress)) {
+      _searchTransition.parent = kAlwaysDismissedAnimation;
+    }
   }
 
   /// 分类 chips 导航行（可折叠段，40px，仅有收藏分类时存在）：
@@ -1813,6 +1861,7 @@ class _CollapsibleHeader extends StatelessWidget {
     required this.toolbarChild,
     required this.collapsibleChild,
     required this.onSearchTap,
+    required this.searchProgress,
     required this.bellVisible,
     this.flightLabel,
   });
@@ -1826,7 +1875,8 @@ class _CollapsibleHeader extends StatelessWidget {
   /// 可折叠段（chips 导航行 + 条件标签行；胶囊行由本组件负责）
   final Widget collapsibleChild;
 
-  final VoidCallback onSearchTap;
+  final Future<void> Function(SearchCapsuleOrigin) onSearchTap;
+  final Animation<double> searchProgress;
 
   /// 工具栏右簇是否有 🔔（决定落位格的横向位置）
   final bool bellVisible;
@@ -1854,11 +1904,14 @@ class _CollapsibleHeader extends StatelessWidget {
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             // morph 两端 rect（常量推算，见类文档）
+            const height = SearchCapsule.height;
+            const inset = SearchCapsule.inset;
+            final top = statusBarHeight + (_toolbarRowHeight - height) / 2;
             final expandedRect = Rect.fromLTWH(
-              12,
-              statusBarHeight + _toolbarRowHeight + 4,
-              width - 24,
-              40,
+              inset,
+              top + _toolbarRowHeight,
+              width - 2 * inset,
+              height,
             );
             // 右簇（从右缘往左）：8 边距 + [debug 40] + [🔔 40]（compact
             // IconButton 触控目标 40，glyph 24）；再往左是落位 spacer
@@ -1867,13 +1920,20 @@ class _CollapsibleHeader extends StatelessWidget {
             final bellW = bellVisible ? 40.0 : 0.0;
             final slotRight = width - 8 - debugW - bellW;
             final collapsedRect = Rect.fromLTWH(
-              slotRight - 40,
-              statusBarHeight + (_toolbarRowHeight - 40) / 2,
-              40,
-              40,
+              slotRight - height,
+              top,
+              height,
+              height,
             );
             final t = Curves.easeInOutCubic.transform(p1);
             final capsuleRect = Rect.lerp(expandedRect, collapsedRect, t)!;
+            final capsule = SearchCapsule(
+              hintOpacity: (1.0 - t * 1.6).clamp(0.0, 1.0),
+              // 收起后图标与相邻按钮同宽，在 40 的触控区域里居中。
+              iconSize: 20 + 4 * t,
+              iconLeftPadding: 16 - 8 * t,
+              backgroundOpacity: (1.0 - (t - 0.55) / 0.4).clamp(0.0, 1.0),
+            );
 
             return Stack(
               children: [
@@ -1891,25 +1951,30 @@ class _CollapsibleHeader extends StatelessWidget {
                           // 胶囊行占位：高度随 pRow 收缩（胶囊本体在
                           // overlay 层随 p1 飞行）
                           SizedBox(height: _capsuleRowHeight * (1.0 - pRow)),
-                          // chips/标签段（完全折叠后跳过子树构建）：
+                          // chips/标签段（全程保活不销毁内部横向滚动 State）：
                           // **滑入式折叠**——窗口收缩时内容锚定底部，
                           // 顶端被上方 bar 覆盖裁掉，读作"chips 滑入
                           // bar 下方"（原 topCenter+Opacity = 原地压扁
                           // 淡出，与谁都不衔接）。实色滑入不做透明度：
                           // 被不透明 bar 覆盖本身就是消失语义;chips
                           // 的上行与标题前缀的升入连成一条运动线
-                          // （分类名"迁入 bar"一镜到底）
-                          if (pRest < 1.0)
-                            ClipRect(
-                              child: Align(
-                                alignment: Alignment.bottomCenter,
-                                heightFactor: 1.0 - pRest,
-                                child: Opacity(
-                                  opacity: 1.0 - pRest,
+                          // （分类名"迁入 bar"一镜到底）。完全折叠时
+                          // factor=0 归零占高并跳过绘制/命中/焦点/语义，
+                          // 同时保持横向滚动区 State 与滚动偏移不丢失。
+                          _CollapsibleBandBox(
+                            key: const ValueKey('home-collapsible-band'),
+                            factor: 1.0 - pRest,
+                            child: IgnorePointer(
+                              ignoring: pRest >= 1.0,
+                              child: ExcludeFocus(
+                                excluding: pRest >= 1.0,
+                                child: ExcludeSemantics(
+                                  excluding: pRest >= 1.0,
                                   child: collapsibleChild,
                                 ),
                               ),
                             ),
+                          ),
                           // 离线提示条：并入头部下缘，在线时零高
                           const OfflineIndicator(),
                         ],
@@ -1917,28 +1982,13 @@ class _CollapsibleHeader extends StatelessWidget {
                     ),
                   ],
                 ),
-                // 胶囊 morph 层（Hero 起点：跨页一镜到底的另一段）
+                // 打开搜索时以当前胶囊的实际尺寸为起点。
                 Positioned.fromRect(
                   rect: capsuleRect,
-                  child: Hero(
-                    tag: kSearchCapsuleHeroTag,
-                    // 预测返回(user gesture)时胶囊也要 morph 回来
-                    transitionOnUserGestures: true,
-                    flightShuttleBuilder: searchCapsuleFlightShuttle,
-                    child: SearchCapsule(
-                      onTap: onSearchTap,
-                      hintOpacity: (1.0 - t * 1.6).clamp(0.0, 1.0),
-                      // 落位后 glyph 24（与 🔔 等同大）;左内边同步收
-                      // 使图标在 40 格内居中 (40-24)/2=8
-                      iconSize: 20 + 4 * t,
-                      iconLeftPadding: 16 - 8 * t,
-                      // 收尾阶段灰底渐隐：落位后是纯图标，与 🔔 等
-                      // 裸图标按钮同族（带色块停在图标簇里很突兀）
-                      backgroundOpacity: (1.0 - (t - 0.55) / 0.4).clamp(
-                        0.0,
-                        1.0,
-                      ),
-                    ),
+                  child: SearchCapsuleSource(
+                    progress: searchProgress,
+                    onOpen: onSearchTap,
+                    capsule: capsule,
                   ),
                 ),
                 // chip→标题飞行标签（最上层，覆盖 chips 行与工具栏）
@@ -2081,6 +2131,130 @@ class _ChipFlightLabel extends StatelessWidget {
   }
 }
 
+/// 可折叠内容段的稳定单层容器：等价于 `ClipRect + Align(bottomCenter, heightFactor)`，
+/// 通过单层 [RenderProxyBox] 全程保持子树挂载不丢 State（含内部横向滚动偏移），
+/// 并在完全展开（`factor >= 1.0`）或完全隐藏（`factor <= 0.0`）时完全跳过裁剪离屏层。
+class _CollapsibleBandBox extends SingleChildRenderObjectWidget {
+  const _CollapsibleBandBox({
+    super.key,
+    required this.factor,
+    required super.child,
+  });
+
+  final double factor;
+
+  @override
+  _RenderCollapsibleBandBox createRenderObject(BuildContext context) =>
+      _RenderCollapsibleBandBox(factor: factor);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderCollapsibleBandBox renderObject,
+  ) {
+    renderObject.factor = factor;
+  }
+}
+
+class _RenderCollapsibleBandBox extends RenderProxyBox {
+  _RenderCollapsibleBandBox({required double factor})
+    : _factor = factor.clamp(0.0, 1.0);
+
+  double _factor;
+
+  final LayerHandle<ClipRectLayer> _clipRectLayer =
+      LayerHandle<ClipRectLayer>();
+
+  set factor(double value) {
+    final clamped = value.clamp(0.0, 1.0);
+    if (_factor == clamped) return;
+    _factor = clamped;
+    markNeedsLayout();
+    markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(constraints, parentUsesSize: true);
+    if (_factor >= 1.0) {
+      size = constraints.constrain(child.size);
+    } else if (_factor <= 0.0) {
+      size = constraints.constrain(Size(child.size.width, 0.0));
+    } else {
+      size = constraints.constrain(
+        Size(child.size.width, child.size.height * _factor),
+      );
+    }
+  }
+
+  double get _childOffsetY =>
+      child == null ? 0.0 : size.height - child!.size.height;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (_factor <= 0.0) return false;
+    return super.hitTest(result, position: position);
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final child = this.child;
+    if (child == null || _factor <= 0.0) return false;
+    if (_factor >= 1.0) {
+      return child.hitTest(result, position: position);
+    }
+    return result.addWithPaintOffset(
+      offset: Offset(0, _childOffsetY),
+      position: position,
+      hitTest: (BoxHitTestResult result, Offset transformed) =>
+          child.hitTest(result, position: transformed),
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (_factor < 1.0) {
+      transform.multiply(Matrix4.translationValues(0.0, _childOffsetY, 0.0));
+    }
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final child = this.child;
+    if (child == null || _factor <= 0.0) {
+      _clipRectLayer.layer = null;
+      return;
+    }
+    // 完全展开：零裁剪层直出绘制。
+    if (_factor >= 1.0) {
+      _clipRectLayer.layer = null;
+      context.paintChild(child, offset);
+      return;
+    }
+    final childOffset = Offset(0, _childOffsetY);
+    _clipRectLayer.layer = context.pushClipRect(
+      needsCompositing,
+      offset,
+      Offset.zero & size,
+      (PaintingContext context, Offset offset) {
+        context.paintChild(child, offset + childOffset);
+      },
+      oldLayer: _clipRectLayer.layer,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clipRectLayer.layer = null;
+    super.dispose();
+  }
+}
+
 /// 列表顶部消隐纱：画在每个 tab 列表自身的 ClipRSuperellipse 内 —— 随横滑
 /// 一起移动（header 固定层版本在收起态罩住列表顶端 = 横滑"冻结带"
 /// + 糊掉包裹圆角，已废）。
@@ -2094,7 +2268,7 @@ class _ChipFlightLabel extends StatelessWidget {
 ///   卡片上咬出豁口（"缺一块"）
 /// - 正常浏览（任意态深滚，内容真被 seam 裁切）：满强度 bg→透明
 ///   消散，无硬切直角 —— composer 顶栏同款消散语言
-class _TopEdgeFade extends StatelessWidget {
+class _TopEdgeFade extends StatefulWidget {
   const _TopEdgeFade({
     required this.headerController,
     required this.scrollController,
@@ -2106,47 +2280,109 @@ class _TopEdgeFade extends StatelessWidget {
   final double topInset;
 
   @override
+  State<_TopEdgeFade> createState() => _TopEdgeFadeState();
+}
+
+typedef _TopEdgeFadeStateValue = ({double seam, double cut});
+
+class _TopEdgeFadeState extends State<_TopEdgeFade> {
+  static const _backdrop = PageBackdrop();
+
+  late _TopEdgeFadeStateValue _fadeState;
+  double? _cachedCut;
+  ShaderCallback? _cachedShaderCallback;
+
+  @override
+  void initState() {
+    super.initState();
+    _fadeState = _computeFadeState();
+    widget.headerController.addListener(_handleSourceChanged);
+    widget.scrollController.addListener(_handleSourceChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TopEdgeFade oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.headerController, widget.headerController)) {
+      oldWidget.headerController.removeListener(_handleSourceChanged);
+      widget.headerController.addListener(_handleSourceChanged);
+    }
+    if (!identical(oldWidget.scrollController, widget.scrollController)) {
+      oldWidget.scrollController.removeListener(_handleSourceChanged);
+      widget.scrollController.addListener(_handleSourceChanged);
+    }
+    _fadeState = _computeFadeState();
+  }
+
+  @override
+  void dispose() {
+    widget.headerController.removeListener(_handleSourceChanged);
+    widget.scrollController.removeListener(_handleSourceChanged);
+    super.dispose();
+  }
+
+  _TopEdgeFadeStateValue _computeFadeState() {
+    final seam = widget.headerController.visibleExtentFor(widget.topInset);
+    final collapsed = widget.topInset - seam;
+    final pixels =
+        widget.scrollController.hasClients &&
+            widget.scrollController.positions.length == 1
+        ? widget.scrollController.position.pixels
+        : 0.0;
+    final rawCut = ((pixels - collapsed) / 8.0).clamp(0.0, 1.0);
+    // 非渐隐态统一归零，避免滚动/头部擦洗期间每帧重建或保留离屏 ShaderMask。
+    if (rawCut <= 0.004) {
+      return (seam: 0.0, cut: 0.0);
+    }
+    return (seam: seam, cut: rawCut);
+  }
+
+  void _handleSourceChanged() {
+    final next = _computeFadeState();
+    // 正常深滚期 seam 恒定、cut 恒为 1.0，或顶区 cut 恒为 0.0，直接短路零重建。
+    if (next == _fadeState) return;
+    setState(() => _fadeState = next);
+  }
+
+  ShaderCallback _shaderCallbackFor(double cut) {
+    if (_cachedCut == cut && _cachedShaderCallback != null) {
+      return _cachedShaderCallback!;
+    }
+    _cachedCut = cut;
+    final gradient = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      // 多停靠点近似 smoothstep（线性两点在梯度尾部有
+      // 可感的"边"），整体强度随 cut
+      colors: [
+        Colors.white.withValues(alpha: cut),
+        Colors.white.withValues(alpha: 0.85 * cut),
+        Colors.white.withValues(alpha: 0.5 * cut),
+        Colors.white.withValues(alpha: 0.15 * cut),
+        Colors.white.withValues(alpha: 0.0),
+      ],
+      stops: const [0.0, 0.25, 0.5, 0.75, 1.0],
+    );
+    return _cachedShaderCallback = gradient.createShader;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: Listenable.merge([headerController, scrollController]),
-      builder: (context, _) {
-        final seam = headerController.visibleExtentFor(topInset);
-        final collapsed = topInset - seam;
-        final pixels =
-            scrollController.hasClients &&
-                scrollController.positions.length == 1
-            ? scrollController.position.pixels
-            : 0.0;
-        final cut = ((pixels - collapsed) / 8.0).clamp(0.0, 1.0);
-        if (cut <= 0.004) return const SizedBox.shrink();
-        return Positioned(
-          top: seam,
-          left: 0,
-          right: 0,
-          height: 24,
-          child: IgnorePointer(
-            // 渐隐的是「页面底」本身：有自定义背景时是背景副本
-            child: ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: (rect) => LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                // 多停靠点近似 smoothstep（线性两点在梯度尾部有
-                // 可感的"边"），整体强度随 cut
-                colors: [
-                  Colors.white.withValues(alpha: cut),
-                  Colors.white.withValues(alpha: 0.85 * cut),
-                  Colors.white.withValues(alpha: 0.5 * cut),
-                  Colors.white.withValues(alpha: 0.15 * cut),
-                  Colors.white.withValues(alpha: 0.0),
-                ],
-                stops: const [0.0, 0.25, 0.5, 0.75, 1.0],
-              ).createShader(rect),
-              child: const PageBackdrop(),
-            ),
-          ),
-        );
-      },
+    final (:seam, :cut) = _fadeState;
+    if (cut <= 0.0) return const SizedBox.shrink();
+    return Positioned(
+      top: seam,
+      left: 0,
+      right: 0,
+      height: 24,
+      child: IgnorePointer(
+        // 渐隐的是「页面底」本身：有自定义背景时是背景副本
+        child: ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: _shaderCallbackFor(cut),
+          child: _backdrop,
+        ),
+      ),
     );
   }
 }
@@ -2215,17 +2451,18 @@ class _TitleTabPrefix extends StatelessWidget {
                       // 长分类名截断：上限 110，窄面板下随外层 Flexible
                       // 进一步收缩（省略号），空间永远先由前缀让出
                       constraints: const BoxConstraints(maxWidth: 110),
-                      child: Opacity(
-                        opacity: nameOpacity,
-                        child: Text(
-                          name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                            color: colorScheme.onSurface,
-                          ),
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: nameOpacity >= 1.0
+                              ? colorScheme.onSurface
+                              : colorScheme.onSurface.withValues(
+                                  alpha: colorScheme.onSurface.a * nameOpacity,
+                                ),
                         ),
                       ),
                     ),
@@ -2458,17 +2695,16 @@ class _CategoryChip extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14),
           alignment: Alignment.center,
-          child: Opacity(
-            opacity: labelOpacity,
-            child: Text(
-              label,
-              key: labelKey,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.0,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                color: fg,
-              ),
+          child: Text(
+            label,
+            key: labelKey,
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.0,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: labelOpacity >= 1.0
+                  ? fg
+                  : fg.withValues(alpha: fg.a * labelOpacity),
             ),
           ),
         ),
@@ -2561,14 +2797,16 @@ class _TopicListState extends ConsumerState<_TopicList>
   final Map<int, ({Object signature, Widget widget})> _topicItemCache = {};
   static const _topicItemCacheCapacity = 64;
 
-  /// keyed reconcile 的行 key 常量(pill/提示条/footer 三个固定行)
+  /// 续读条单独占一行，增删时依赖稳定的话题 key 保留滚动位置。
   static const _pillKeyValue = 'topics-pill';
   static const _filterHintKeyValue = 'topics-filter-hint';
   static const _footerKeyValue = 'topics-footer';
   static const _topInsetKeyValue = 'topics-top-inset';
   static const _bottomInsetKeyValue = 'topics-bottom-inset';
   static const _pinnedHeaderKeyValue = 'topics-pinned-header';
-  static const _topicRowOffset = 4;
+  static const _readLaterKeyValue = 'topics-read-later';
+  static const _readLaterIndex = 3;
+  int _topicRowOffset = _readLaterIndex + 1;
   final _pinnedTopics = PinnedTopicsController();
   bool _markingPinnedRead = false;
   final _listController = ListController();
@@ -2578,8 +2816,11 @@ class _TopicListState extends ConsumerState<_TopicList>
   List<Topic>? _visibleIndexSource;
   Map<int, int> _topicIdToVisibleIndex = const {};
 
-  void _syncVisibleTopics(List<Topic> topics) {
-    if (identical(_visibleIndexSource, topics)) return;
+  void _syncVisibleTopics(List<Topic> topics, int rowOffset) {
+    if (identical(_visibleIndexSource, topics) && _topicRowOffset == rowOffset) {
+      return;
+    }
+    _topicRowOffset = rowOffset;
     _visibleIndexSource = topics;
     _topicIdToVisibleIndex = {
       for (var i = 0; i < topics.length; i++) topics[i].id: i,
@@ -3119,6 +3360,9 @@ class _TopicListState extends ConsumerState<_TopicList>
       });
     }
 
+    final showReadLater =
+        widget.categoryId == null && ref.watch(showReadLaterInFeedProvider);
+    final topicRowOffset = _readLaterIndex + (showReadLater ? 2 : 1);
     final content = visibleTopicsAsync.when(
       skipLoadingOnRefresh: true,
       skipLoadingOnReload: true,
@@ -3126,7 +3370,7 @@ class _TopicListState extends ConsumerState<_TopicList>
         final newTopicCount = presentation.incomingCount;
         final hasNewTopics = newTopicCount > 0 || presentation.loadingUpdates;
         final hasFilterHint = showFilterHint && hiddenCount > 0;
-        _syncVisibleTopics(topics);
+        _syncVisibleTopics(topics, topicRowOffset);
 
         return TopicCardPrewarmScope(
           topics: topics,
@@ -3184,6 +3428,7 @@ class _TopicListState extends ConsumerState<_TopicList>
                         _topInsetKeyValue,
                         _pillKeyValue,
                         _filterHintKeyValue,
+                        if (showReadLater) _readLaterKeyValue,
                         _pinnedHeaderKeyValue,
                         for (final topic in topics) 'topic-${topic.id}',
                         _footerKeyValue,
@@ -3228,7 +3473,10 @@ class _TopicListState extends ConsumerState<_TopicList>
                                 )
                               : const SizedBox.shrink();
                         }
-                        if (index == 3) {
+                        if (showReadLater && index == _readLaterIndex) {
+                          return const ReadLaterFeedEntry();
+                        }
+                        if (index == topicRowOffset - 1) {
                           if (_pinnedTopics.pinned.isEmpty) {
                             return const SizedBox.shrink();
                           }
@@ -3245,12 +3493,12 @@ class _TopicListState extends ConsumerState<_TopicList>
                                 : null,
                           );
                         }
-                        if (index == topics.length + _topicRowOffset + 1) {
+                        if (index == topics.length + topicRowOffset + 1) {
                           return SizedBox(
                             height: 12 + MediaQuery.paddingOf(context).bottom,
                           );
                         }
-                        final topicIndex = index - _topicRowOffset;
+                        final topicIndex = index - topicRowOffset;
                         if (topicIndex >= topics.length) {
                           final notifier = ref.watch(
                             topicListProvider(providerKey).notifier,

@@ -42,6 +42,7 @@ cd "${PROJECT_ROOT}"
 echo "==> Preparing Flutter dependencies"
 flutter config --enable-linux-desktop
 flutter precache --linux
+"${DART_BIN}" tool/package_patch.dart
 flutter pub get
 
 echo "==> Generating l10n"
@@ -148,7 +149,7 @@ echo "==> Vendoring Cargo dependencies for offline Linux builds"
     --versioned-dirs
     cargo-vendor
     --manifest-path
-    core/net_core/Cargo.toml
+    core/Cargo.toml
   )
 
   for manifest in "${RUST_MANIFESTS[@]}"; do

@@ -41,7 +41,12 @@ class CdkSessionGate extends ConsumerWidget {
         loading: () => const Center(child: LoadingSpinner()),
         error: (error, _) => CdkError(
           error: error,
-          retry: () => ref.invalidate(cdkClientProvider),
+          retry: () async {
+            if (ref.read(cdkUserInfoProvider).hasError) {
+              await ref.read(cdkUserInfoProvider.notifier).refresh();
+            }
+            if (context.mounted) ref.invalidate(cdkClientProvider);
+          },
         ),
       );
 }
@@ -84,8 +89,10 @@ class _CdkErrorState extends ConsumerState<CdkError> {
       if (widget.error is OAuthExpiredException) {
         if (!await ref.read(cdkOAuthServiceProvider).authorize(context)) return;
         if (!mounted) return;
-        await ref.read(cdkUserInfoProvider.notifier).refresh();
-        if (!mounted) return;
+        final confirmed = await ref
+            .read(cdkUserInfoProvider.notifier)
+            .confirmFreshSession();
+        if (!confirmed || !mounted) return;
         ref.invalidate(cdkClientProvider);
       } else {
         await widget.retry();

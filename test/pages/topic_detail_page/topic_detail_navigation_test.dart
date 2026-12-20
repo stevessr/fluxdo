@@ -4,12 +4,14 @@ import 'dart:ui' show GestureSettings;
 import 'package:ai_model_manager/ai_model_manager.dart';
 import 'package:common_ui/common_ui.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fluxdo/l10n/s.dart';
 import 'package:fluxdo/models/category.dart';
 import 'package:fluxdo/models/nested_topic.dart';
+import 'package:fluxdo/models/read_later_item.dart';
 import 'package:fluxdo/models/topic.dart';
 import 'package:fluxdo/models/user.dart';
 import 'package:fluxdo/pages/topic_detail_page/topic_detail_page.dart';
@@ -29,16 +31,27 @@ import 'package:fluxdo/providers/core_providers.dart';
 import 'package:fluxdo/providers/message_bus_providers.dart';
 import 'package:fluxdo/providers/nested_topic_provider.dart';
 import 'package:fluxdo/providers/preferences_provider.dart';
+import 'package:fluxdo/providers/read_later_provider.dart';
 import 'package:fluxdo/providers/theme_provider.dart';
 import 'package:fluxdo/providers/topic_detail_provider.dart';
+import 'package:fluxdo/providers/user_content_providers.dart';
 import 'package:fluxdo/services/local_notification_service.dart';
 import 'package:fluxdo/services/discourse/discourse_service.dart';
 import 'package:fluxdo/widgets/common/fullscreen_swipe_back.dart';
+import 'package:fluxdo/widgets/common/smart_avatar.dart';
+import 'package:fluxdo/widgets/share/share_image_preview.dart';
+import 'package:fluxdo/widgets/share/share_image_widget.dart';
+import 'package:fluxdo/widgets/share/share_post_selection.dart';
 import 'package:fluxdo/widgets/nested/nested_reading_scope.dart';
 import 'package:fluxdo/widgets/post/inline_posts_scope.dart';
 import 'package:fluxdo/widgets/post/post_item/widgets/embedded_posts.dart';
 import 'package:fluxdo/widgets/post/post_item/widgets/post_action_bar.dart';
 import 'package:fluxdo/widgets/post/post_item_skeleton.dart';
+import 'package:fluxdo/widgets/read_later/read_later_bubble.dart';
+import 'package:fluxdo/widgets/read_later/read_later_overlay.dart';
+import 'package:fluxdo/widgets/topic/painted_topic_card.dart';
+import 'package:fluxdo/widgets/topic/topic_item_builder.dart';
+import 'package:fluxdo/widgets/topic/topic_preview_dialog.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -99,6 +112,18 @@ class _PagingService extends Fake implements DiscourseService {
   late Completer<TopicDetail> refresh;
   late Completer<NestedContextResponse> nestedContext;
   int detailCalls = 0;
+  final firstPost = Completer<String?>();
+  final singlePosts = <({int topicId, int number, Completer<Post> result})>[];
+
+  @override
+  Future<Post> getPostByNumber(int topicId, int postNumber) {
+    final result = Completer<Post>();
+    singlePosts.add((topicId: topicId, number: postNumber, result: result));
+    return result.future;
+  }
+
+  @override
+  Future<String?> getTopicFirstPostCooked(int topicId) => firstPost.future;
 
   @override
   Future<NestedContextResponse> getNestedContext(
@@ -158,6 +183,10 @@ class _PagingService extends Fake implements DiscourseService {
 class _CurrentUser extends CurrentUserNotifier {
   @override
   User? build() => null;
+
+  void signIn() {
+    state = AsyncValue.data(User(id: 1, username: 'alice', trustLevel: 2));
+  }
 }
 
 class _TopicChannel extends TopicChannelNotifier {
@@ -228,6 +257,7 @@ void main() {
         topicChannelProvider(42).overrideWith(() => _TopicChannel(42)),
         topicTrackingStateProvider.overrideWith(_Tracking.new),
         messageBusInitProvider.overrideWith(_MessageBusInit.new),
+        userStatusProvider.overrideWithBuild((_, _) => const {}),
         nestedTopicProvider.overrideWith2(
           (params) => _NestedNotifier(
             params,
@@ -270,18 +300,31 @@ void main() {
     int initialFloor = 60,
     bool embedded = true,
     bool withFullscreenBack = false,
+    bool parentActive = true,
+    bool nestedNavigator = false,
+    bool withBubble = false,
   }) {
     final detail = TopicDetailPage(
       topicId: 42,
       scrollToPostNumber: initialFloor,
       embeddedMode: embedded,
+      parentActive: parentActive,
       instanceId: 'navigation-test',
     );
+    final home = nestedNavigator
+        ? Navigator(
+            onGenerateRoute: (_) =>
+                InteractionPageRoute(builder: (_) => detail),
+          )
+        : detail;
     return UncontrolledProviderScope(
       container: container,
       child: TranslationProvider(
         child: MaterialApp(
           navigatorKey: navigatorKey,
+          builder: withBubble
+              ? (_, child) => Stack(children: [child!, const ReadLaterBubble()])
+              : null,
           locale: const Locale('zh'),
           supportedLocales: AppLocaleUtils.supportedLocales,
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
@@ -298,7 +341,7 @@ void main() {
                   ),
                 )
               : null,
-          home: withFullscreenBack ? const SizedBox.shrink() : detail,
+          home: withFullscreenBack ? const SizedBox.shrink() : home,
           initialRoute: withFullscreenBack ? '/topic' : null,
           routes: {if (withFullscreenBack) '/topic': (_) => detail},
         ),
@@ -324,6 +367,649 @@ void main() {
     // 详情页销毁后，内联帖子缓存还有 30 秒的保活期。
     await tester.pump(const Duration(seconds: 31));
   }
+
+  Future<void> startImageSelection(WidgetTester tester) async {
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byTooltip(S.current.topicDetail_moreOptions),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final action = find.text(S.current.topicDetail_generateShareImage);
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openImageSelection(WidgetTester tester, {int floor = 60}) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app(initialFloor: floor, embedded: false));
+    await tester.pumpAndSettle();
+    await startImageSelection(tester);
+  }
+
+  List<Post> sharedPosts(WidgetTester tester) =>
+      tester.widget<ShareImageWidget>(find.byType(ShareImageWidget)).posts;
+
+  testWidgets('图片分享从第 60 楼只补取主帖，返回后原位加选回复', (tester) async {
+    await openImageSelection(tester);
+    final before = tester.getTopLeft(floor(60));
+    final shortcut = find.text('分享主帖');
+    await tester.tap(shortcut);
+    await tester.tap(shortcut);
+    await tester.pump();
+    final request = service.singlePosts.single;
+    expect((request.topicId, request.number), (42, 1));
+    expect(find.byType(ShareImagePreview), findsNothing);
+    final first = _detail(1, 1).postStream.posts.single.copyWith(id: 1234);
+    request.result.complete(first);
+    await tester.pumpAndSettle();
+    expect(sharedPosts(tester), [first]);
+    expect(find.text('https://linux.do/t/42/1'), findsOneWidget);
+    await tester.tap(find.text('已选 1 层'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(floor(60)), before);
+    expect(find.widgetWithText(InputChip, '#1'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('share-post-60')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('生成图片 (2)'));
+    await tester.pumpAndSettle();
+    expect(sharedPosts(tester).map((p) => p.postNumber), [1, 60]);
+    expect(service.singlePosts, hasLength(1));
+    expect(service.previousCalls, 0);
+    expect(service.windows, isEmpty);
+    expect(service.detailCalls, 0);
+    expect(notifier.firstLoadedPost, 40);
+  });
+
+  testWidgets('图片分享已加载主帖时直接预览，关闭后保留当前楼层', (tester) async {
+    initialDetail = _detail(1, 99);
+    await openImageSelection(tester);
+    await tester.tap(find.text('分享主帖'));
+    await tester.pumpAndSettle();
+    expect(
+      sharedPosts(tester).single,
+      same(initialDetail.postStream.posts.first),
+    );
+    expect(service.singlePosts, isEmpty);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ShareImagePreview),
+        matching: find.byTooltip(S.current.common_close),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ShareSelectionBar), findsNothing);
+    expectFloorAtTop(tester, 60);
+  });
+
+  testWidgets('图片分享树形阅读优先用树中更新的主帖', (tester) async {
+    initialDetail = _detail(1, 25, total: 25);
+    final first = initialDetail.postStream.posts.first.copyWith(
+      version: 2,
+      cooked: '<p>新正文</p>',
+    );
+    nestedState = NestedTopicState(
+      opPost: first,
+      roots: [NestedNode(post: initialDetail.postStream.posts[1])],
+    );
+    await container
+        .read(preferencesProvider.notifier)
+        .setDefaultNestedView(true);
+    await openImageSelection(tester, floor: 1);
+    await tester.tap(find.text('分享主帖'));
+    await tester.pumpAndSettle();
+    expect(sharedPosts(tester).single, same(first));
+    expect(service.singlePosts, isEmpty);
+  });
+
+  testWidgets('图片分享补取主帖时改选或退出，迟到的请求不会打开预览', (tester) async {
+    await openImageSelection(tester);
+    final first = _detail(1, 1).postStream.posts.single;
+    await tester.tap(find.text('分享主帖'));
+    await tester.pump();
+    final avatar = find.byKey(const ValueKey('share-post-60'));
+    await tester.tap(avatar);
+    await tester.pumpAndSettle();
+    service.singlePosts.single.result.complete(first);
+    await tester.pumpAndSettle();
+    expect(find.byType(ShareImagePreview), findsNothing);
+    expect(find.widgetWithText(InputChip, '#60'), findsOneWidget);
+    await tester.tap(avatar);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享主帖'));
+    await tester.pump();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await startImageSelection(tester);
+    service.singlePosts.last.result.complete(first);
+    await tester.pumpAndSettle();
+    expect(find.byType(ShareImagePreview), findsNothing);
+    expect(find.text('分享主帖'), findsOneWidget);
+  });
+
+  testWidgets('图片分享主帖加载失败可重试，隐藏的主帖不会出图', (tester) async {
+    await openImageSelection(tester);
+    await tester.tap(find.text('分享主帖'));
+    service.singlePosts.single.result.completeError(StateError('暂时离线'));
+    await tester.pumpAndSettle();
+    expect(find.text(S.current.share_getPostFailed), findsOneWidget);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享主帖'));
+    service.singlePosts.last.result.complete(
+      _detail(1, 1).postStream.posts.single.copyWith(hidden: true),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(S.current.share_postUnavailable), findsOneWidget);
+    expect(find.byType(ShareImagePreview), findsNothing);
+    expect(find.text('分享主帖'), findsOneWidget);
+  });
+
+  testWidgets('图片分享在详情页原位勾选，跨屏生成后可以回到阅读位置继续选', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app(embedded: false));
+    await tester.pumpAndSettle();
+    final list = tester.widget<TopicPostList>(find.byType(TopicPostList));
+    final position = list.scrollController.offset;
+    final before = tester.getTopLeft(floor(60));
+
+    await startImageSelection(tester);
+    expect(find.byType(ShareImagePreview), findsNothing);
+    expect(find.byType(ShareSelectionBar), findsOneWidget);
+    expect(list.scrollController.offset, position);
+    expect(tester.getTopLeft(floor(60)), before);
+    expect(find.text('分享主帖'), findsOneWidget);
+    expect(service.singlePosts, isEmpty);
+    final first = find.byKey(const ValueKey('share-post-60'));
+    expect(
+      find.descendant(of: first, matching: find.byType(SmartAvatar)),
+      findsWidgets,
+    );
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+    expect(find.text('生成图片 (1)'), findsOneWidget);
+    expect(find.text('分享主帖'), findsNothing);
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+    expect(find.text('点击头像选择楼层'), findsOneWidget);
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+
+    list.scrollController.jumpTo(position + 940);
+    await tester.pumpAndSettle();
+    final next = find.byType(ShareSelectableAvatar).hitTestable().first;
+    final other = tester.widget<ShareSelectableAvatar>(next).post;
+    expect(other.postNumber, greaterThan(60));
+    await tester.tap(next);
+    await tester.pumpAndSettle();
+    final after = list.scrollController.offset;
+    await tester.tap(find.text('生成图片 (2)'));
+    await tester.pumpAndSettle();
+    final poster = tester.widget<ShareImageWidget>(
+      find.byType(ShareImageWidget),
+    );
+    expect(poster.posts.map((post) => post.postNumber), [60, other.postNumber]);
+    expect(find.text('https://linux.do/t/42/60'), findsOneWidget);
+    await tester.tap(find.text('已选 2 层'));
+    await tester.pumpAndSettle();
+    expect(list.scrollController.offset, after);
+    expect(find.text('生成图片 (2)'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(ShareSelectionBar), findsNothing);
+    expect(find.byType(TopicPostList), findsOneWidget);
+    expect(list.scrollController.offset, after);
+    expect(service.detailCalls, 0);
+    expect(service.singlePosts, isEmpty);
+  });
+
+  testWidgets('图片分享单楼入口默认勾选当前回复，关闭海报后恢复普通头像', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    final actions = tester.widget<PostActionBar>(
+      find.byWidgetPredicate(
+        (widget) => widget is PostActionBar && widget.post.postNumber == 60,
+      ),
+    );
+    final target = actions.post;
+    actions.onShowMoreMenu();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(S.current.post_generateShareImage));
+    await tester.pumpAndSettle();
+    expect(find.text('生成图片 (1)'), findsOneWidget);
+    await tester.tap(find.text('生成图片 (1)'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ShareImageWidget>(find.byType(ShareImageWidget))
+          .posts
+          .single,
+      target,
+    );
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ShareImagePreview),
+        matching: find.byTooltip(S.current.common_close),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ShareSelectionBar), findsNothing);
+    expect(find.byKey(const ValueKey('share-post-60')), findsNothing);
+    expectFloorAtTop(tester, 60);
+  });
+
+  testWidgets('图片分享树形模式的主帖和回复头像都能勾选', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    initialDetail = _detail(1, 25, total: 25);
+    nestedState = NestedTopicState(
+      opPost: initialDetail.postStream.posts.first,
+      roots: [
+        for (final post in initialDetail.postStream.posts.skip(1))
+          NestedNode(post: post),
+      ],
+    );
+    await container
+        .read(preferencesProvider.notifier)
+        .setDefaultNestedView(true);
+    await tester.pumpWidget(app(initialFloor: 1));
+    await tester.pumpAndSettle();
+    await startImageSelection(tester);
+    for (final n in [2, 1]) {
+      final avatar = find.byKey(ValueKey('share-post-$n')).hitTestable();
+      await tester.tap(avatar);
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text('生成图片 (2)'));
+    await tester.pumpAndSettle();
+    final poster = tester.widget<ShareImageWidget>(
+      find.byType(ShareImageWidget),
+    );
+    expect(poster.posts.map((p) => p.postNumber), [1, 2]);
+  });
+
+  Future<void> toggleReadLater(WidgetTester tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(TopicFilterButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('bottom_menu_tile_read_later')));
+    await tester.pumpAndSettle();
+  }
+
+  List<Object?> recordFeedback(WidgetTester tester) {
+    final feedback = <Object?>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'HapticFeedback.vibrate') feedback.add(call.arguments);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    return feedback;
+  }
+
+  testWidgets('长按话题在主楼加载前保存，滑进最新卡片后松手续读已读楼层', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    container.read(appReadyProvider.notifier).state = true;
+    final topic = Topic(
+      id: 42,
+      title: '话题列表里的长文',
+      slug: 'preview',
+      postsCount: 90,
+      replyCount: 89,
+      views: 300,
+      likeCount: 20,
+      categoryId: '1',
+      lastReadPostNumber: 60,
+      excerpt: '主楼摘要不能充当第 60 楼的摘录',
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: TranslationProvider(
+          child: MaterialApp(
+            navigatorKey: navigatorKey,
+            builder: (context, child) =>
+                Stack(children: [child!, const ReadLaterBubble()]),
+            home: Scaffold(
+              body: Center(
+                child: Builder(
+                  builder: (context) => buildTopicItem(
+                    context: context,
+                    topic: topic,
+                    isSelected: false,
+                    onTap: () => fail('保存预览不应打开话题'),
+                    enableLongPress: true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final card = find.byType(PaintedTopicCard);
+    final sourceRect = tester.getRect(card);
+    await tester.longPress(card);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.byTooltip('加入稍后阅读'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TopicPreviewDialog), findsNothing);
+    expect(tester.getRect(card), sourceRect);
+    expect(service.detailCalls, 0);
+    expect(find.text(S.current.readLater_addedWithHint), findsOneWidget);
+    final saved = container.read(readLaterProvider).single;
+    expect(saved.scrollToPostNumber, 60);
+    expect(saved.excerpt, isNull);
+    service.firstPost.complete('<p>迟到的主楼</p>');
+    await tester.pump();
+
+    // 数量未变时也要根据当前清单读取目标。
+    final store = container.read(readLaterProvider.notifier);
+    store.add(
+      ReadLaterItem(topicId: 7, title: '其他话题', addedAt: DateTime.now()),
+    );
+    await tester.pumpAndSettle();
+    store.add(saved);
+    await tester.pumpAndSettle();
+    final feedback = recordFeedback(tester);
+    final press = await tester.startGesture(
+      tester.getCenter(find.byType(ReadLaterBubble)),
+    );
+    await tester.pump(const Duration(milliseconds: 360));
+    await tester.pumpAndSettle();
+    expect(find.text('松手取消'), findsOneWidget);
+    final latest = find.byKey(const ValueKey('read-later-quick-42'));
+    await press.moveTo(tester.getCenter(latest));
+    await tester.pump();
+    expect(find.text('松手打开'), findsOneWidget);
+    await press.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(feedback, [
+      'HapticFeedbackType.lightImpact',
+      'HapticFeedbackType.selectionClick',
+    ]);
+    expect(find.byType(ReadLaterOverlay), findsNothing);
+    final opened = tester.widget<TopicDetailPage>(find.byType(TopicDetailPage));
+    expect(opened.topicId, 42);
+    expect(opened.initialTitle, topic.title);
+    expect(opened.scrollToPostNumber, 60);
+    expect(container.read(readLaterProvider).map((e) => e.topicId), [42, 7]);
+
+    // 首次请求尚未返回，连续续读也不能再次压入同一个话题。
+    final calls = service.detailCalls;
+    ReadLaterOverlay.openTopic(saved);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.widget(find.byType(TopicDetailPage)), same(opened));
+    expect(service.detailCalls, calls);
+    navigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(card, findsOneWidget);
+  });
+
+  testWidgets('滑进后排卡片、滑出和重新进入有不同反馈，松手才在当前话题定位', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    container.read(appReadyProvider.notifier).state = true;
+    final store = container.read(readLaterProvider.notifier);
+    store.add(
+      ReadLaterItem(
+        topicId: 42,
+        title: '当前话题',
+        scrollToPostNumber: 80,
+        addedAt: DateTime.now(),
+      ),
+    );
+    store.add(
+      ReadLaterItem(topicId: 7, title: '最新加入', addedAt: DateTime.now()),
+    );
+    await tester.pumpWidget(app(withBubble: true));
+    await tester.pumpAndSettle();
+    final page = tester.state(find.byType(TopicDetailPage));
+    final feedback = recordFeedback(tester);
+    final origin = tester.getCenter(find.byType(ReadLaterBubble));
+    final press = await tester.startGesture(origin);
+    await tester.pump(const Duration(milliseconds: 360));
+    await tester.pumpAndSettle();
+    expect(feedback, ['HapticFeedbackType.lightImpact']);
+    final second = find.byKey(const ValueKey('read-later-quick-42'));
+    final exposedTitle = tester.getTopLeft(second) + const Offset(80, 24);
+    await press.moveTo(exposedTitle);
+    await tester.pump();
+    expect(find.text('松手打开'), findsOneWidget);
+    await press.moveBy(const Offset(2, 1));
+    await tester.pump();
+    await press.moveTo(origin);
+    await tester.pump();
+    expect(find.text('松手取消'), findsOneWidget);
+    await press.moveTo(exposedTitle);
+    await tester.pump();
+    expect(find.text('松手打开'), findsOneWidget);
+    expect(feedback, [
+      'HapticFeedbackType.lightImpact',
+      'HapticFeedbackType.selectionClick',
+      'HapticFeedbackType.mediumImpact',
+      'HapticFeedbackType.selectionClick',
+    ]);
+    expectFloorAtTop(tester, 60);
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(tester.state(find.byType(TopicDetailPage)), same(page));
+    expectFloorAtTop(tester, 80);
+    expect(navigatorKey.currentState!.canPop(), isFalse);
+    expect(service.detailCalls, 0);
+  });
+
+  testWidgets('稍后阅读从提示打开清单，移除最后一条后可在详情页撤销', (tester) async {
+    await toggleReadLater(tester);
+    final saved = container.read(readLaterProvider).single;
+    expect(saved.topicId, 42);
+    expect(saved.scrollToPostNumber, 60);
+    expect(saved.excerpt, 'Content for floor 60.');
+    await tester.tap(find.text('查看'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsOneWidget);
+    expect(find.text('读到 #60'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('移除'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsNothing);
+    expect(container.read(readLaterProvider), isEmpty);
+    expect(find.byType(TopicDetailPage), findsOneWidget);
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(container.read(readLaterProvider).single, same(saved));
+
+    await tester.tap(find.byKey(const ValueKey('bottom_menu_tile_read_later')));
+    await tester.pumpAndSettle();
+    expect(container.read(readLaterProvider), isEmpty);
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(container.read(readLaterProvider).single, same(saved));
+  });
+
+  testWidgets('点击当前话题的稍后阅读卡片只收起清单，不重复打开详情或重置位置', (tester) async {
+    await toggleReadLater(tester);
+    final saved = container.read(readLaterProvider).single;
+    final page = tester.state(find.byType(TopicDetailPage));
+    final list = tester.widget<TopicPostList>(find.byType(TopicPostList));
+    list.scrollController.jumpTo(list.scrollController.offset + 25);
+    await tester.pumpAndSettle();
+    final offset = list.scrollController.offset;
+    await tester.tap(find.text('查看'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReadLaterOverlay),
+        matching: find.text(saved.title),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsNothing);
+    expect(navigatorKey.currentState!.canPop(), isFalse);
+    expect(tester.state(find.byType(TopicDetailPage)), same(page));
+    expect(list.scrollController.offset, closeTo(offset, 0.5));
+    expect(service.detailCalls, 0);
+    expect(container.read(readLaterProvider).single, same(saved));
+  });
+
+  testWidgets('全屏话题页续读另一个楼层时原地定位，可回到原阅读位置', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 812);
+    addTearDown(tester.view.reset);
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app(embedded: false));
+    await tester.pumpAndSettle();
+    final page = tester.state(find.byType(TopicDetailPage));
+    final saved = ReadLaterItem(
+      topicId: 42,
+      title: '话题',
+      scrollToPostNumber: 80,
+      addedAt: DateTime.now(),
+    );
+    ReadLaterOverlay.openTopic(saved);
+    await tester.pumpAndSettle();
+    expect(tester.state(find.byType(TopicDetailPage)), same(page));
+    expectFloorAtTop(tester, 80);
+    expect(find.text('回到 #60'), findsOneWidget);
+    expect(service.detailCalls, 0);
+
+    ReadLaterOverlay.openTopic(
+      ReadLaterItem(topicId: 42, title: saved.title, addedAt: DateTime.now()),
+    );
+    await tester.pumpAndSettle();
+    expectFloorAtTop(tester, 80);
+    expect(navigatorKey.currentState!.canPop(), isFalse);
+  });
+
+  testWidgets('内层话题可原地续读，根导航打开其他页面后不改变后台阅读位置', (tester) async {
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app(nestedNavigator: true));
+    await tester.pumpAndSettle();
+    final root = navigatorKey.currentState!;
+    expect(TopicDetailPage.resumeIfCurrent(root, topicId: 42), isTrue);
+    expect(TopicDetailPage.resumeIfCurrent(root, topicId: 7), isFalse);
+    unawaited(
+      root.push<void>(
+        InteractionPageRoute(
+          builder: (_) => const Scaffold(body: Text('其他页面')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    ReadLaterOverlay.openTopic(
+      ReadLaterItem(
+        topicId: 42,
+        title: '话题',
+        scrollToPostNumber: 80,
+        addedAt: DateTime.now(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final opened = tester.widget<TopicDetailPage>(find.byType(TopicDetailPage));
+    expect(opened.embeddedMode, isFalse);
+    expect(opened.scrollToPostNumber, 80);
+    navigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('其他页面'), findsOneWidget);
+    root.pop();
+    await tester.pumpAndSettle();
+    expectFloorAtTop(tester, 60);
+  });
+
+  testWidgets('本机最近浏览只记录实际显示的话题，退出时更新阅读楼层', (tester) async {
+    addTearDown(() => disposePage(tester));
+    (container.read(currentUserProvider.notifier) as _CurrentUser).signIn();
+    await tester.pumpWidget(app(parentActive: false));
+    await tester.pumpAndSettle();
+    expect(container.read(recentlyViewedTopicsProvider), isEmpty);
+
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    final topic = container.read(recentlyViewedTopicsProvider).single;
+    expect(topic.id, 42);
+    expect(topic.lastReadPostNumber, 60);
+    expect(
+      prefs.getString('recently_viewed_topics_v1'),
+      isNot(contains('Content for floor')),
+    );
+
+    await tester.pumpWidget(app(initialFloor: 70));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    container.invalidate(recentlyViewedTopicsProvider);
+    expect(
+      container.read(recentlyViewedTopicsProvider).single.lastReadPostNumber,
+      70,
+    );
+  });
+
+  testWidgets('后台标签不接管续读，切回前台后才复用原实例', (tester) async {
+    addTearDown(() => disposePage(tester));
+    await tester.pumpWidget(app(parentActive: false));
+    await tester.pumpAndSettle();
+    final page = tester.state(find.byType(TopicDetailPage));
+    final root = navigatorKey.currentState!;
+    expect(TopicDetailPage.resumeIfCurrent(root, topicId: 42), isFalse);
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    expect(tester.state(find.byType(TopicDetailPage)), same(page));
+    expect(TopicDetailPage.resumeIfCurrent(root, topicId: 42), isTrue);
+  });
+
+  testWidgets('稍后阅读已满时可直接查看，连续打开只展示一层且不丢失条目', (tester) async {
+    final store = container.read(readLaterProvider.notifier);
+    for (var i = 1; i <= maxReadLaterItems; i++) {
+      store.add(
+        ReadLaterItem(topicId: i, title: '话题 $i', addedAt: DateTime.now()),
+      );
+    }
+    final original = container.read(readLaterProvider);
+    await toggleReadLater(tester);
+    expect(
+      find.text(S.current.topicDetail_readLaterFull(maxReadLaterItems)),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('查看'));
+    unawaited(ReadLaterOverlay.show());
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsOneWidget);
+    navigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.byType(ReadLaterOverlay), findsNothing);
+    expect(container.read(readLaterOverlayOpenProvider), isFalse);
+    expect(container.read(readLaterProvider), same(original));
+  });
 
   for (final aiPaging in [true, false]) {
     testWidgets('底栏缓慢横拖可定位楼层，${aiPaging ? '左拖时 AI 分页保持原位' : '右拖时详情页保持打开'}', (
@@ -411,11 +1097,19 @@ void main() {
     await diagonal.cancel();
     await tester.pumpAndSettle();
     final readingOffset = scroll.offset;
-    await tester.dragFrom(const Offset(320, 400), const Offset(-280, -20));
+    await tester.dragFrom(
+      const Offset(320, 400),
+      const Offset(-280, -20),
+      touchSlopX: 30,
+    );
     await tester.pumpAndSettle();
     expect(pager.page, 1);
     expect(find.byType(AiChatPage), findsOneWidget);
-    await tester.dragFrom(const Offset(70, 400), const Offset(280, -20));
+    await tester.dragFrom(
+      const Offset(70, 400),
+      const Offset(280, -20),
+      touchSlopX: 30,
+    );
     await tester.pumpAndSettle();
     expect(pager.page, 0);
     expect(scroll.offset, closeTo(readingOffset, 0.5));

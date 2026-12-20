@@ -20,9 +20,14 @@ packages/
   common_ui/            通用交互组件、形状与强调 token
   m3e_ui/               Material 3 Expressive 组件
   app_icons/            图标库
-core/net_core/          网络核心（Rust）
+core/                   原生核心 Cargo Workspace（Rust）
+  fluxdo_core/          统一打包壳（唯一 cdylib / staticlib，产 libfluxdo_core）
+  net_core/             网络核心（纯 rlib）
+  highlight_core/       语法高亮核心（纯 rlib）
+  svg_core/             复杂静态 SVG 光栅化核心（纯 rlib）
 assets/themes/          内置主题 JSON（启动时自动扫描）
 tool/                   mise 任务背后的 Dart 脚本
+  package_patches/      第三方 pub 包标准补丁（自动应用到 .tooling/patched_packages）
 test/architecture/      架构守卫测试
 .agents/skills/         按需加载的工作流
 ```
@@ -32,7 +37,8 @@ test/architecture/      架构守卫测试
 ```sh
 mise install             # 按 mise.toml 安装 Flutter / Rust / JDK 并同步 .tooling/flutter_sdk
 mise init                # 新克隆 / 新 worktree 一键初始化（子模块 + SDK 链接 + bootstrap + sync）
-mise r sync              # pub get、增量 l10n、证书资源；mise dev / build 会自动执行
+mise r sync              # 第三方包补丁、pub get、增量 l10n、证书资源；mise dev / build 会自动执行
+mise r patches           # 准备第三方 pub 包本地补丁；mise r patches:check 校验是否最新
 mise r doctor            # 检查开发环境与生成产物
 mise l10n                # 生成国际化代码；mise l10n:check 校验是否最新
 mise analyze             # flutter analyze
@@ -47,14 +53,15 @@ mise dev / build         # flutter run / build（支持 mise dev macos 等简写
 
 - **时间**：Discourse API 的时间都是 UTC。解析用 `TimeUtils.parseUtcTime()`，显示用 `TimeUtils` 的 `format*` 方法（`lib/utils/time_utils.dart`）；禁止直接 `DateTime.parse()` / `tryParse()`，禁止在 `TimeUtils` 之外调用 `.toLocal()`。
 - **路由与弹窗**：使用 `InteractionPageRoute`、`showAppDialog`、`showAppBottomSheet` 等统一入口，不直接用 `MaterialPageRoute`、`showDialog`、`showModalBottomSheet`（[守卫](test/architecture/interaction_entry_points_test.dart)）。关闭根层弹框用 `Navigator.of(context, rootNavigator: true)` 或弹框自己的 context，裸 `pop` 会误关嵌套导航里的页面。
-- **横向手势**：页面级横向分页使用 `common_ui` 的 `DirectionalPageView` / `DirectionalTabBarView`。分页通过项目维护的 [Flutter 补丁](tool/flutter_patches/horizontal_drag.patch) 把 `DirectionalHorizontalDragGestureRecognizer` 交给原生 `Scrollable`，全屏返回通过统一转场使用同一识别器。起手须超过设备触摸阈值且满足 `abs(dx) > 2 * abs(dy)`，横滑未成立时纵向先过阈值就退出本轮竞争，接管后允许反向拖回。内层进度条、菜单等控件保留各自的方向规则，手写识别器从当前 `MediaQuery` 读取设备触摸阈值。回归测试用较小的设备阈值分步拖动，同时检查控件响应与外层滚动或路由状态。图片缩放、文本选择、平台视图等专用手势单独评估。新增分页能力先扩展公共组件，存量原生分页按[守卫](test/architecture/directional_paging_entry_points_test.dart)中的逐文件基线只减不增，迁移后同步下调基线。
+- **横向手势**：页面级横向分页使用 `common_ui` 的 `DirectionalPageView` / `DirectionalTabBarView`。分页通过项目维护的 [Flutter 补丁](tool/flutter_patches/horizontal_drag.patch) 把 `DirectionalHorizontalDragGestureRecognizer` 交给原生 `Scrollable`，全屏返回、侧滑操作项和分类抽屉面板使用同一识别器。触摸起手须超过水平门槛（常规设备 `20~24dp`，纵向退出仍沿用设备原触摸阈值）且满足 `abs(dx) > 2.5 * abs(dy)`，分页甩动速度门槛为 `365 px/s`，横滑未成立时纵向先过阈值就退出本轮竞争，接管后允许反向拖回。内层进度条、菜单等控件保留各自的方向规则，手写识别器从当前 `MediaQuery` 读取设备触摸阈值。回归测试用较小的设备阈值分步拖动，同时检查控件响应与外层滚动或路由状态。图片缩放、文本选择、平台视图等专用手势单独评估。新增分页能力先扩展公共组件，存量原生分页按[守卫](test/architecture/directional_paging_entry_points_test.dart)中的逐文件基线只减不增，迁移后同步下调基线。
 - **主题 token**：颜色和圆角必须经过主题 token，同一块区域里的颜色、圆角保持一致。圆角用 `context.shapes`，图标强调色用 `context.emphasis`，分类色用 `ColorUtils.category`。细则与新增主题见 [fluxdo-theme](.agents/skills/fluxdo-theme/SKILL.md)，守卫见 `test/architecture/` 下的 ratchet 测试。
 - **国际化**：界面文案一律走 arb，以 `zh` 为基准语言；只用文本插入的方式改 arb。流程见 [fluxdo-l10n](.agents/skills/fluxdo-l10n/SKILL.md)。
 - 新增**内置静态 SVG** 时，将源文件直接放在 `assets/icons/`，AI 品牌和思考图标分别放在 `assets/ai_brands/`、`assets/icons/thinking/`。Flutter 构建时自动编译为 SI，界面用 `AppSvgAsset('assets/icons/my_icon.svg')` 按原路径加载。Flutter 只转换目录的直接子文件，新增子目录时在 `pubspec.yaml` 给该目录配置 `transformers: *svgToSi`。许可证等文本放在单独目录。
 - **视觉变化需确认**：颜色、字号、字重、间距、动效等用户能察觉的变化，要先经维护者确认；不要在性能优化或重构中顺带修改。
 - **不写硬编码白名单**：「需要处理哪些」从数据或类型推导，不靠手写常量列表。
+- **原生核心（`core/`）**：`core/` 是统一 Cargo Workspace（共享唯一 `core/Cargo.lock` 与 `core/.cargo/config.toml`）。每个独立原生能力各成纯 `rlib` 子 crate（如 `net_core`、`highlight_core`），彼此不跨功能耦合、不单独产动态/静态库；统一由 `core/fluxdo_core` 打包壳聚合并导出 C ABI 为五端单一产物 `libfluxdo_core`（共享 Rust 运行时、公共依赖与跨 crate LTO 控体积），Dart 侧统一经 `lib/services/native/fluxdo_core_library.dart` 加载（[守卫](test/architecture/core_workspace_boundary_test.dart)）。
 - **跨平台**：平台层改动要评估全部五个平台。
-- **依赖**：新增或升级依赖时，先查 pub.dev 使用最新稳定版；不得擅自修改 SDK 约束。
+- **依赖**：新增或升级依赖时，先查 pub.dev 使用最新稳定版；不得擅自修改 SDK 约束。需向第三方 pub 包补充最小修复或扩展钩子时，优先在 `tool/package_patches/` 维护标准补丁文件（通过 `dart tool/package_patch.dart` 应用到 `.tooling/patched_packages/`，不改全局 `PUB_CACHE`），避免整包复制入库（详见 [tool/package_patches/README.md](tool/package_patches/README.md)）。
 - **注释与提交信息**：使用中文；描述功能本身，不写「仿 XX」「XX 式」等特指其他产品的说法。
 - **文档**：`docs/` 只放长期参考（入口文档、设计依据、长期契约）；会话过程、诊断输出、方案草稿不入库；内容从问题和约束出发分析，不以其他产品的做法为依据。见 [fluxdo-docs](.agents/skills/fluxdo-docs/SKILL.md)。
 

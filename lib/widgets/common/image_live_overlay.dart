@@ -51,7 +51,6 @@ class ImageLiveOverlay extends ConsumerStatefulWidget {
     required this.onModeChanged,
     this.sourceKey = '',
     this.passive = false,
-    this.keepDockVisibleWhenZoomed = false,
     this.onChromeHoverChanged,
     this.onRequestToggleChrome,
     this.initialTapGlobalPosition,
@@ -76,8 +75,6 @@ class ImageLiveOverlay extends ConsumerStatefulWidget {
   /// 仅在识别完成后提供悬停 I-beam 光标与直接拖选文字，点击/双击完全透传。
   final bool passive;
 
-  /// 放大时是否仍保持底部模式胶囊可见（桌面端保持可见，移动端缩放时自动隐去）。
-  final bool keepDockVisibleWhenZoomed;
   final ValueChanged<bool>? onChromeHoverChanged;
   final VoidCallback? onRequestToggleChrome;
   final Offset? initialTapGlobalPosition;
@@ -176,8 +173,14 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
     if (widget.mode != ImageLiveOverlayMode.liveText) return false;
     if (_selectLineAt(globalPosition)) return true;
     if (_reading) {
+      final point = _computePriorityPoint(globalPosition);
+      if (point != null &&
+          _detectedBoxes.isNotEmpty &&
+          !_nearText(point, _detectedBoxes)) {
+        return false;
+      }
       _pendingSelectionGlobalPosition = globalPosition;
-      _pendingSelectionImagePosition = _computePriorityPoint(globalPosition);
+      _pendingSelectionImagePosition = point;
       return true;
     }
     return false;
@@ -201,19 +204,34 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
     return point != null && _selectLineAtImagePoint(point);
   }
 
-  bool _selectLineAtImagePoint(Offset point) {
+  // 长按同时承担打开图片菜单的职责，行间留白不能被相邻文字吸附。
+  // 检测框和最终命中共用屏幕上的小容差，不随原图分辨率或放大倍数扩大。
+  double get _longPressReach {
     final box = context.findRenderObject();
-    if (box is! RenderBox || !box.hasSize || _layout == null) return false;
-    final display = _displayRect(box.size);
-    if (display.isEmpty) return false;
-    final hit = _layout!.glyphAt(
-      point.dx,
-      point.dy,
-      reach: 10 * _imageSize.width / display.width,
-    );
+    if (box is! RenderBox || !box.hasSize) return 0;
+    final width = _displayRect(box.size).width;
+    return width > 0 ? 2 * _imageSize.width / width : 0;
+  }
+
+  bool _nearText(Offset point, List<Rect> boxes) {
+    final reach = _longPressReach;
+    return boxes.any((rect) => rect.inflate(reach).contains(point));
+  }
+
+  bool _selectLineAtImagePoint(Offset point) {
+    final layout = _layout;
+    if (layout == null) return false;
+    final reach = _longPressReach;
+    if (reach <= 0) return false;
+    final hit = layout.glyphAt(point.dx, point.dy, reach: reach);
     if (hit == null) return false;
+    final glyph = layout.glyphs[hit];
+    if (glyph.text.trim().isEmpty ||
+        !glyph.bounds.inflate(reach).contains(point)) {
+      return false;
+    }
     setState(() {
-      _selection = _layout!.lineRangeOf(hit);
+      _selection = layout.lineRangeOf(hit);
       _pendingSelectionGlobalPosition = null;
       _pendingSelectionImagePosition = null;
       _initialSelectionResolved = true;
@@ -609,6 +627,19 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
     return Size.zero;
   }
 
+  bool _fallbackToImageMenu() {
+    final onMissed = widget.onInitialTapMissed;
+    if (onMissed == null ||
+        _initialSelectionResolved ||
+        widget.mode != ImageLiveOverlayMode.liveText) {
+      return false;
+    }
+    _token.cancel('long-press-missed');
+    widget.onClose();
+    onMissed();
+    return true;
+  }
+
   Future<void> _startFlow({bool download = false}) async {
     _token.cancel();
     final token = _token = CancelToken();
@@ -633,6 +664,7 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
         if (!mounted || token.isCancelled) return;
         if (widget.passive) return;
         if (!download) {
+          if (_fallbackToImageMenu()) return;
           setState(() {
             _needsDownload = true;
             _downloading = false;
@@ -699,11 +731,7 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
           // 排队期间缩放或平移图片，也要保留长按时指向的原图位置。
           _pendingSelectionImagePosition = priority;
         }
-        final hasMissFallback =
-            !widget.passive &&
-            priority != null &&
-            widget.onInitialTapMissed != null;
-        var missedLongPress = false;
+        if (priority == null && _fallbackToImageMenu()) return;
         final service = ref.read(localOcrServiceProvider);
         final decodedImg = _decodedImage;
         final paths = useSystemEngine
@@ -745,19 +773,11 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
           },
           onDetected: (w, h, boxes) {
             if (!mounted || token.isCancelled) return;
-            if (hasMissFallback) {
-              final reach = w * 0.05;
-              final nearAny = boxes.any(
-                (b) => b.inflate(reach).contains(priority),
-              );
-              if (!nearAny) {
-                missedLongPress = true;
-                token.cancel('long-press-missed');
-                final onMissed = widget.onInitialTapMissed;
-                widget.onClose();
-                onMissed?.call();
-                return;
-              }
+            final point = _pendingSelectionImagePosition;
+            if (point != null &&
+                !_nearText(point, boxes) &&
+                _fallbackToImageMenu()) {
+              return;
             }
             setState(() {
               _detectedBoxes = boxes;
@@ -772,9 +792,10 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
             _updateLayoutKeepingSelection(partial);
           },
         );
-        if (!mounted || token.isCancelled || missedLongPress) return;
+        if (!mounted || token.isCancelled) return;
         _ocrResult = ocr;
         _updateLayoutKeepingSelection(ocr);
+        if (_fallbackToImageMenu()) return;
         setState(() {
           _reading = false;
           _ocrProgress = null;
@@ -794,13 +815,6 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
             loadRgba: decodedImg == null ? null : readRgba,
           );
         }
-
-        if (hasMissFallback && (ocr.isEmpty || !_initialSelectionResolved)) {
-          final onMissed = widget.onInitialTapMissed;
-          widget.onClose();
-          onMissed?.call();
-          return;
-        }
       }
 
       if (ocr.isEmpty) {
@@ -816,6 +830,7 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
       }
     } catch (error, stackTrace) {
       if (!mounted || token.isCancelled) return;
+      if (_fallbackToImageMenu()) return;
       if (widget.passive) {
         AppLogger.warning('后台静默识字失败: $error', tag: 'OCR');
         setState(() {
@@ -1398,6 +1413,12 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
 
   void _onCanvasTapUp(TapUpDetails details, Size viewport) {
     if (widget.mode != ImageLiveOverlayMode.liveText) return;
+    // 沉浸模式下即使整幅图都是文字，也能单击唤回图片菜单入口。
+    if (!widget.chromeVisible.value && widget.onRequestToggleChrome != null) {
+      _clearQuickTapWindow();
+      widget.onRequestToggleChrome!();
+      return;
+    }
     final layout = _layout;
     final imageSize = _imageSize;
     if (layout == null || layout.isEmpty || imageSize.isEmpty) return;
@@ -1631,9 +1652,6 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
                   ]),
                   child: bottomDockChild,
                   builder: (context, child) {
-                    final chromeShown = widget.chromeVisible.value;
-                    final isZoomed =
-                        (controller?.details?.totalScale ?? 1.0) > 1.02;
                     final slideOffset = controller?.slideOffset ?? Offset.zero;
                     final dismissOpacity = viewport.height > 0
                         ? (1.0 - slideOffset.distance * 2.0 / viewport.height)
@@ -1641,9 +1659,7 @@ class ImageLiveOverlayState extends ConsumerState<ImageLiveOverlay>
                         : 1.0;
                     final visible =
                         _hasBlockingStatus ||
-                        (chromeShown &&
-                            _activeDrag == null &&
-                            (widget.keepDockVisibleWhenZoomed || !isZoomed));
+                        (widget.chromeVisible.value && _activeDrag == null);
                     return IgnorePointer(
                       ignoring: !visible || dismissOpacity == 0,
                       child: Opacity(

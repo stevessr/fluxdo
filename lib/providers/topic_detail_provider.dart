@@ -2,17 +2,22 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../constants.dart';
 import '../l10n/s.dart';
 import '../models/topic.dart';
 import '../models/mention_user.dart';
 import '../models/pending_post.dart';
 import '../models/user.dart';
+import '../modules/mini_apps/mini_app_providers.dart';
+import '../modules/mini_apps/mini_app_url.dart';
 import '../plugins/plugins.dart';
 import '../services/preloaded_data_service.dart';
 import '../widgets/common/anchor_guard_sliver.dart';
 import 'bookmark_sync_controller.dart';
 import 'core_providers.dart';
 import 'message_bus/models.dart';
+import 'selected_topic_provider.dart';
+import 'topic_session_provider.dart';
 
 part 'topic_detail/_loading_methods.dart';
 part 'topic_detail/_filter_methods.dart';
@@ -48,6 +53,7 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
   final TopicDetailParams arg;
   static const postPageSize = 20;
   int _postWindowRevision = 0;
+  int _buildGeneration = 0;
 
   bool _isCurrentWindow(int revision) =>
       ref.mounted && revision == _postWindowRevision;
@@ -96,6 +102,8 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
   bool _filterTopLevelReplies = false;  // 只看顶层回复
   /// 待加载的新帖子 ID 队列（对齐 Discourse _newPostsInStream）
   final List<int> _pendingNewPostIds = [];
+  /// 详情处于 loading 期间收到的新帖 ID，待新 state 落地后回放
+  final List<int> _deferredCreatedPostIds = [];
   bool _isLoadingNewPosts = false;
 
   bool get hasMoreAfter => _hasMoreAfter;
@@ -113,11 +121,15 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
   bool get isTopLevelMode => _filterTopLevelReplies;
   bool get _isFilteredMode => _filter != null || _usernameFilter != null || _filterTopLevelReplies;
 
+  /// 记录已扫描过小程序嵌入的帖子内容签名，避免重复扫描 cooked HTML。
+  final Map<int, int> _miniAppScanSignatures = {};
+
   /// 根据 posts 和 stream 统一计算边界状态
   ///
   /// 所有需要更新 hasMoreBefore/hasMoreAfter 的地方都应该调用此方法，
   /// 确保判断逻辑的一致性。
   void _updateBoundaryState(List<Post> posts, List<int> stream) {
+    _prefetchMiniAppEmbeds(posts);
     if (posts.isEmpty || stream.isEmpty) {
       _hasMoreBefore = false;
       _hasMoreAfter = false;
@@ -131,6 +143,27 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
     final lastPostId = posts.last.id;
     final lastIndex = stream.indexOf(lastPostId);
     _hasMoreAfter = lastIndex != -1 && lastIndex < stream.length - 1;
+  }
+
+  /// 对新落地帖子中包含的小程序嵌入提前后台预取详情，减少滑到卡片时的加载等待。
+  void _prefetchMiniAppEmbeds(List<Post> posts) {
+    if (!ref.mounted || posts.isEmpty) return;
+    final ids = <String>[];
+    for (final post in posts) {
+      final cooked = post.cooked;
+      final sig = Object.hash(cooked.length, cooked.hashCode);
+      if (_miniAppScanSignatures[post.id] == sig) continue;
+      _miniAppScanSignatures[post.id] = sig;
+      final found = MiniAppUrl.extractEmbedIds(cooked, AppConstants.baseUrl);
+      if (found.isNotEmpty) {
+        ids.addAll(found);
+      }
+    }
+    if (ids.isEmpty) return;
+    scheduleMicrotask(() {
+      if (!ref.mounted) return;
+      ref.read(miniAppDetailsPrefetcherProvider).prefetch(ids);
+    });
   }
 
   /// 用缓存补齐详情里的推荐话题(新响应带了就刷新缓存,没带就回填)
@@ -325,6 +358,24 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
   @override
   Future<TopicDetail> build() async {
     debugPrint('[TopicDetailNotifier] build called with topicId=${arg.topicId}, postNumber=${arg.postNumber}');
+    final generation = ++_buildGeneration;
+    var disposed = false;
+
+    // 随当前话题详情实例（含 30s 宽限期）保活对应滚动位置与会话态：
+    // 平行视界挪槽或短时退栈返回不丢状态，详情彻底销毁后自动释放。
+    if (arg.instanceId.isNotEmpty) {
+      ref.listen<int?>(
+        detailScrollPositionProvider((
+          topicId: arg.topicId,
+          instanceId: arg.instanceId,
+        )),
+        (_, _) {},
+      );
+    }
+    ref.listen<TopicSessionState>(
+      topicSessionProvider(arg.topicId),
+      (_, _) {},
+    );
 
     // 注册活跃实例(见 _activeParams);autoDispose 时反注册。
     // build 重跑(refresh)会重复进入,先去重再追加保持"最近激活在尾"。
@@ -332,6 +383,10 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
     registered.remove(arg);
     registered.add(arg);
     ref.onDispose(() {
+      disposed = true;
+      if (_buildGeneration == generation) {
+        _buildGeneration++;
+      }
       final list = _activeParams[arg.topicId];
       if (list == null) return;
       list.remove(arg);
@@ -362,8 +417,12 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
     _hasMoreBefore = true;
     _isLoadMoreFailed = false;
     _isLoadPreviousFailed = false;
+    _miniAppScanSignatures.clear();
     final service = ref.read(discourseServiceProvider);
     final detail = await service.getTopicDetail(arg.topicId, postNumber: arg.postNumber, trackVisit: true);
+    if (disposed || !ref.mounted || generation != _buildGeneration) {
+      return detail;
+    }
 
     _updateBoundaryState(detail.postStream.posts, detail.postStream.stream);
 
@@ -371,7 +430,27 @@ class TopicDetailNotifier extends AsyncNotifier<TopicDetail> {
     // （如 linux.do 回复扣积分的 reply_cost）
     TopicPluginData.put(arg.topicId, detail.pluginExtras);
 
+    if (_deferredCreatedPostIds.isNotEmpty) {
+      // build 返回后 state 才会切到 AsyncData，在微任务边界回放加载期暂存的新帖
+      scheduleMicrotask(() {
+        if (!disposed && ref.mounted && generation == _buildGeneration) {
+          _drainDeferredCreatedPosts();
+        }
+      });
+    }
+
     return _withSuggestedCache(detail);
+  }
+
+  /// 回放加载期暂存的新帖 ID（已在最新 stream 内的会被幂等过滤）
+  void _drainDeferredCreatedPosts() {
+    if (_deferredCreatedPostIds.isEmpty) return;
+    if (state.isLoading || state.value == null) return;
+    final buffered = List<int>.of(_deferredCreatedPostIds);
+    _deferredCreatedPostIds.clear();
+    for (final postId in buffered) {
+      onNewPostCreated(postId);
+    }
   }
 }
 

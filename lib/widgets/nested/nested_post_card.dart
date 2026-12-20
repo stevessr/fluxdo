@@ -23,14 +23,18 @@ import '../../utils/responsive.dart';
 import '../../utils/time_utils.dart';
 import '../post/post_item/quote_selection_helper.dart';
 import '../post/post_item/render_parse_cache.dart';
+import '../post/post_interaction_scope.dart';
+import '../post/post_reply.dart';
 import '../crypto/crypto_decrypt_sheet.dart';
 import '../../services/crypto/crypto_cipher_format.dart';
 import '../post/post_item/widgets/post_footer_section/post_footer_section.dart';
 import '../post/post_item/widgets/post_stamp_painter.dart';
 import '../post/post_signature_block.dart';
+import '../post/post_typography.dart';
 import '../post/small_action_item.dart';
 import '../common/radial_long_press_menu.dart';
 import '../common/smart_avatar.dart';
+import '../share/share_post_selection.dart';
 import '../user/avatar_action_menu.dart';
 import 'nested_collapsed_bar.dart';
 import 'nested_post_gutter.dart';
@@ -159,7 +163,7 @@ class NestedPostCard extends ConsumerStatefulWidget {
   final bool isLastChild;
   final bool isLoggedIn;
   final Set<String> blockedUsernames;
-  final void Function(Post? replyToPost, {String? initialContent}) onReply;
+  final TopicPostReply onReply;
   final void Function(Post post) onEdit;
   final void Function(int postId) onRefreshPost;
   final void Function(int postNumber) onJumpToPost;
@@ -590,7 +594,7 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
         !isDeletedPlaceholder &&
         !_collapsed;
 
-    // 帖子内容列
+    // 文章列在 Expanded 内取得扣除根卡片内边距与头像栏后的宽度。
     final Widget contentColumn = isDeletedPlaceholder
         ? _buildDeletedLabel(theme)
         : _collapsed
@@ -607,12 +611,20 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
                 ? () => widget.onEdit(post)
                 : null,
           )
-        : _buildArticle(
-            theme,
-            post,
-            style: style,
-            metrics: metrics,
-            showInlineFloorNumber: !useStickyRootBadge,
+        : PostTypographyScope(
+            child: Consumer(
+              builder: (context, ref, _) => _buildArticle(
+                context,
+                theme,
+                post,
+                style: style,
+                metrics: metrics,
+                contentFontScale: ref.watch(
+                  preferencesProvider.select((p) => p.contentFontScale),
+                ),
+                showInlineFloorNumber: !useStickyRootBadge,
+              ),
+            ),
           );
 
     // 主体行
@@ -956,24 +968,22 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
       );
     }
 
-    return card;
+    return PostInteractionScope(post: post, child: card);
   }
 
   /// 帖子文章区
   Widget _buildArticle(
+    BuildContext context,
     ThemeData theme,
     Post post, {
     required _ResolvedNestedStyle style,
     required _NestedLayoutMetrics metrics,
+    required double contentFontScale,
     required bool showInlineFloorNumber,
   }) {
     final isOp = widget.detail.createdBy?.username == post.username;
     final showStamp = _acceptedAnswer || post.canAcceptAnswer;
     final renderData = _renderDataFor(post);
-    final contentFontScale = ref.watch(
-      preferencesProvider.select((p) => p.contentFontScale),
-    );
-
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -1002,12 +1012,11 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
                   CodeSelectionContextTracker.instance.clear(),
               child: renderData.callbacks.render(
                 cookedHtml: renderData.preprocessed,
+                interactionState: PostInteractionScope.forPost(context, post),
                 parsedNodes: renderData.nodes,
-                baseTextStyle: theme.textTheme.bodyMedium?.copyWith(
-                  height: 1.5,
-                  fontSize:
-                      (theme.textTheme.bodyMedium?.fontSize ?? 14) *
-                      contentFontScale,
+                baseTextStyle: PostTypography.resolveBodyStyle(
+                  context,
+                  contentFontScale: contentFontScale,
                 ),
                 selectionEnabled: true,
                 selectionScopeId: post.id,
@@ -1061,15 +1070,16 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
                 showFloorNumber: showInlineFloorNumber,
               ),
               onReply: widget.isLoggedIn
-                  ? ({initialContent}) => widget.onReply(
-                      post.postNumber == 1 ? null : post,
-                      initialContent: initialContent,
-                    )
+                  ? widget.onReply.forPost(post.postNumber == 1 ? null : post)
                   : null,
               onEdit: widget.isLoggedIn && post.canEdit
                   ? () => widget.onEdit(post)
                   : null,
-              onShareAsImage: null,
+              onShareAsImage: ShareSelectionScope.entry(
+                context,
+                widget.topicId,
+                post,
+              ),
               onRefreshPost: widget.onRefreshPost,
               onJumpToPost: widget.onJumpToPost,
               onSolutionChanged: widget.onSolutionChanged,
@@ -1114,38 +1124,44 @@ class _NestedPostCardState extends ConsumerState<NestedPostCard> {
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         if (showInlineAvatar) ...[
-          RadialLongPressMenu(
-            onTap: () => EmbeddedStackScope.openProfile(context, post.username),
-            itemsBuilder: () => buildAvatarMenuItems(
-              context,
-              username: post.username,
-              topicId: widget.topicId,
-              postNumber: post.postNumber,
-              onMentionUser: widget.isLoggedIn
-                  ? (u) => widget.onReply(null, initialContent: '@$u ')
-                  : null,
-            ),
-            pressAreaIndicatorBuilder: (ctx, rect, opacity) => Opacity(
-              opacity: opacity,
+          ShareSelectableAvatar(
+            topicId: widget.topicId,
+            post: post,
+            size: metrics.avatarSize,
+            child: RadialLongPressMenu(
+              onTap: () =>
+                  EmbeddedStackScope.openProfile(context, post.username),
+              itemsBuilder: () => buildAvatarMenuItems(
+                context,
+                username: post.username,
+                topicId: widget.topicId,
+                postNumber: post.postNumber,
+                onMentionUser: widget.isLoggedIn
+                    ? (u) => widget.onReply(null, initialContent: '@$u ')
+                    : null,
+              ),
+              pressAreaIndicatorBuilder: (ctx, rect, opacity) => Opacity(
+                opacity: opacity,
+                child: SmartAvatar(
+                  imageUrl: post.avatarTemplate.isNotEmpty
+                      ? NestedPostAvatar.resolveUrl(post.avatarTemplate)
+                      : null,
+                  radius: rect.shortestSide / 2,
+                  fallbackText: post.username,
+                  border: Border.all(
+                    color: Theme.of(ctx).colorScheme.primary,
+                    width: 2,
+                  ),
+                ),
+              ),
               child: SmartAvatar(
                 imageUrl: post.avatarTemplate.isNotEmpty
                     ? NestedPostAvatar.resolveUrl(post.avatarTemplate)
                     : null,
-                radius: rect.shortestSide / 2,
+                radius: metrics.avatarSize / 2,
+                backgroundColor: theme.colorScheme.surfaceContainerHighest,
                 fallbackText: post.username,
-                border: Border.all(
-                  color: Theme.of(ctx).colorScheme.primary,
-                  width: 2,
-                ),
               ),
-            ),
-            child: SmartAvatar(
-              imageUrl: post.avatarTemplate.isNotEmpty
-                  ? NestedPostAvatar.resolveUrl(post.avatarTemplate)
-                  : null,
-              radius: metrics.avatarSize / 2,
-              backgroundColor: theme.colorScheme.surfaceContainerHighest,
-              fallbackText: post.username,
             ),
           ),
           const SizedBox(width: 6),
