@@ -76,6 +76,7 @@ jobs:
         run: |
           mkdir -p assets/certs assets/images/llm
           dart tool/sync_ide_sdk.dart --quiet
+          dart tool/package_patch.dart
           flutter pub get
           dart run tool/gen_l10n.dart
       - name: Analyze plugin UI and service

@@ -50,7 +50,9 @@ jobs:
 
       - name: Restore locked dependencies
         if: matrix.task != 'format'
-        run: flutter pub get --enforce-lockfile
+        run: |
+          dart tool/package_patch.dart
+          flutter pub get --enforce-lockfile
 
       - name: Generate localization
         if: matrix.task != 'format'
