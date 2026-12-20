@@ -366,10 +366,6 @@ open class MainActivity : FlutterFragmentActivity() {
         vpnBypassChannel = null
         picoVrChannel?.dispose()
         picoVrChannel = null
-        publicFileChannel?.dispose()
-        publicFileChannel = null
-        mediaTranscodeChannel?.dispose()
-        mediaTranscodeChannel = null
         browserSafeAreaChannel?.dispose()
         browserSafeAreaChannel = null
         externalPluginChannel?.dispose()
