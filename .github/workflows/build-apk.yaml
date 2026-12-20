@@ -60,7 +60,7 @@ concurrency:
 
 env:
   # 与 pubspec.yaml / .fvmrc 及主构建工作流统一，避免旧版本不满足 SDK 约束。
-  FLUTTER_VERSION: '3.50.1'
+  FLUTTER_VERSION: '3.50.3'
   # 与 upstream/dev 及主构建工作流的 NDK 版本保持一致。
   ANDROID_NDK_VERSION: '27.3.13750724'
 
@@ -196,9 +196,12 @@ jobs:
           channel: stable
           cache: true
 
-      # flutterw imports dart_console before its own pub-get preparation.
+      # Apply local third-party package patches before resolving deps;
+      # flutterw also imports dart_console before its own pub-get preparation.
       - name: Install Flutter dependencies
-        run: flutter pub get
+        run: |
+          dart tool/package_patch.dart
+          flutter pub get
 
       - name: Add Maven Central fallback for Flutter Gradle plugins
         shell: bash
