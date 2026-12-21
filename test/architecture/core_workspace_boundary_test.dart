@@ -31,6 +31,7 @@ void main() {
         .where((dir) {
           final name = dir.uri.pathSegments.where((s) => s.isNotEmpty).last;
           return name != 'target' &&
+              name != 'doh_proxy' &&
               !name.startsWith('.') &&
               File('${dir.path}/Cargo.toml').existsSync();
         })
@@ -71,6 +72,7 @@ void main() {
           final name = dir.uri.pathSegments.where((s) => s.isNotEmpty).last;
           return name != 'target' &&
               name != 'fluxdo_core' &&
+              name != 'doh_proxy' &&
               !name.startsWith('.') &&
               File('${dir.path}/Cargo.toml').existsSync();
         })

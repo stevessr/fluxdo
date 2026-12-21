@@ -1,4 +1,5 @@
-import 'package:common_ui/common_ui.dart' show UiShapesContext, UiEmphasis;
+import 'package:common_ui/common_ui.dart'
+    show AppDropdown, AppDropdownItem, UiShapesContext, UiEmphasis;
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -152,16 +153,15 @@ class _LongImageUploadDialogState extends State<LongImageUploadDialog> {
                     style: theme.textTheme.bodyMedium,
                   ),
                 ),
-                DropdownButton<int>(
+                AppDropdown<int>(
                   value: _partCount,
-                  hint: Text(S.current.imageUpload_longImageSelectCount),
+                  hint: S.current.imageUpload_longImageSelectCount,
+                  enabled: !_isProcessing,
                   items: [
                     for (var count = 2; count <= _maxPartCount; count++)
-                      DropdownMenuItem(value: count, child: Text('$count')),
+                      AppDropdownItem(value: count, label: '$count'),
                   ],
-                  onChanged: _isProcessing
-                      ? null
-                      : (value) => setState(() => _partCount = value),
+                  onChanged: (value) => setState(() => _partCount = value),
                 ),
               ],
             ),

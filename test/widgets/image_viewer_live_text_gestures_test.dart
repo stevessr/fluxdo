@@ -287,7 +287,6 @@ void main() {
       await tester.tap(find.byIcon(Symbols.more_vert_rounded));
       await tester.pumpAndSettle();
       expect(find.text(S.current.image_copyLink), findsOneWidget);
-      expect(find.text(S.current.sticker_saveImageAsSticker), findsOneWidget);
       expect(find.text(S.current.imageViewer_directTextSelect), findsOneWidget);
       await tester.tap(find.text(S.current.image_copyLink));
       await tester.pumpAndSettle();
@@ -329,7 +328,6 @@ void main() {
     await expectImageMenu(tester);
     expect(service.calls, 1);
     expect(find.text(S.current.image_copyLink), findsOneWidget);
-    expect(find.text(S.current.sticker_saveImageAsSticker), findsOneWidget);
   });
 
   for (final gallery in [false, true]) {

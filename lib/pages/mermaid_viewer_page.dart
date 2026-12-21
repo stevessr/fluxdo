@@ -64,25 +64,13 @@ class _MermaidViewerPageState extends State<MermaidViewerPage> {
 
   /// 切位图查看器(复用其手势/保存/分享体系)。
   void _openAsImage() {
-    Navigator.pushReplacement(
-      context,
-      InteractionPageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.transparent,
-        pageBuilder: (_, _, _) => ImageViewerPage(
-          imageUrl: widget.fallbackImageUrl,
-          enableShare: true,
-        ),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-            buildPredictiveBackPageTransitions(
-              context,
-              animation,
-              secondaryAnimation,
-              child,
-              transitionBuilder: (_, animation, _, child) =>
-                  FadeTransition(opacity: animation, child: child),
-            ),
-      ),
+    final parentContext = Navigator.of(context).context;
+    Navigator.of(context).pop();
+    if (!parentContext.mounted) return;
+    ImageViewerPage.open(
+      parentContext,
+      widget.fallbackImageUrl,
+      enableShare: true,
     );
   }
 

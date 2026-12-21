@@ -20,7 +20,6 @@ const legacyUiImportBudget = <String, int>{
   'lib/widgets/chat/chat_message_flag_sheet.dart': 1,
   'lib/widgets/chat/online_status_avatar.dart': 1,
   'lib/widgets/markdown_editor/color_insert_dialog.dart': 1,
-  'lib/widgets/settings/shared_cache_management_section.dart': 1,
   'lib/widgets/topic/add_to_board_sheet.dart': 1,
   'lib/widgets/topic/topic_personal_pin_button.dart': 1,
   'lib/widgets/user/account_switch_loading.dart': 1,
