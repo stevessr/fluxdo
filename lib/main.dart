@@ -63,17 +63,13 @@ import 'l10n/s.dart';
 import 'services/network/doh/network_settings_service.dart';
 import 'services/network/network_lifecycle_coordinator.dart';
 import 'services/network/proxy/proxy_settings_service.dart';
-import 'services/network/rhttp/rhttp_settings_service.dart';
 import 'services/network/webview/webview_adapter_settings_service.dart';
 import 'services/eruda_settings_service.dart';
-
-import 'package:rhttp/rhttp.dart' as rhttp;
 
 import 'services/network/vpn_auto_toggle_service.dart';
 import 'services/network/vpn_bypass_service.dart';
 import 'services/network/doh_proxy/proxy_certificate.dart';
 import 'services/cf_challenge_logger.dart';
-import 'services/cf_challenge_service.dart';
 import 'services/browser_trust_coordinator.dart';
 import 'services/fonts/font_catalog.dart';
 import 'services/fonts/font_download_service.dart';
@@ -182,12 +178,6 @@ import 'widgets/keyboard_shortcut_handler.dart';
 import 'widgets/esc_fallback_observer.dart';
 import 'utils/platform_utils.dart';
 import 'utils/discourse_url_parser.dart';
-
-/// 初始化 rhttp Rust runtime
-Future<bool> _initRhttp() async {
-  await rhttp.Rhttp.init();
-  return true;
-}
 
 /// 应用 Android 屏幕刷新率偏好。
 /// 旧 0 自动归一化为 -1；-2 为智能策略，正数为固定刷新率。

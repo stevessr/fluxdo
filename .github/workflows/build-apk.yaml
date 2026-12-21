@@ -476,8 +476,8 @@ jobs:
               *) echo "无法从 APK 文件名识别 ABI: ${apk}" >&2; exit 1 ;;
             esac
             for abi in "${abis[@]}"; do
-              if ! unzip -Z1 "${apk}" | grep -Fxq "lib/${abi}/libfluxdo_net.so"; then
-                echo "APK 缺少 ${abi} 的网络核心原生库" >&2
+              if ! unzip -Z1 "${apk}" | grep -Fxq "lib/${abi}/libfluxdo_core.so"; then
+                echo "APK 缺少 ${abi} 的原生核心库 (libfluxdo_core.so)" >&2
                 exit 1
               fi
             done

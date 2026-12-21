@@ -11,8 +11,6 @@ import '../../../providers/core_providers.dart';
 import '../../../providers/ldc_providers.dart';
 import '../../../providers/theme_provider.dart';
 import '../../../services/account_manager.dart';
-import '../../../services/cdk_oauth_service.dart';
-import '../../../services/ldc_oauth_service.dart';
 import '../../../widgets/cdk_balance_card.dart';
 import '../../../widgets/ldc_balance_card.dart';
 import '../core/metaverse_service.dart';
