@@ -217,19 +217,41 @@ jobs:
 
           path = Path(sys.argv[1])
           text = path.read_text()
+          mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+
+          def insert_mirror(block_name: str) -> None:
+              global text
+              start = text.find(block_name)
+              if start == -1:
+                  return
+              repos = text.find("repositories {", start)
+              if repos == -1:
+                  return
+              close = text.find("}", repos)
+              if close != -1 and "maven-central.storage-download.googleapis.com" in text[repos:close]:
+                  return
+              line_start = text.rfind("\n", 0, repos) + 1
+              indent = text[line_start:repos] + "    "
+              insert_at = repos + len("repositories {")
+              text = text[:insert_at] + f"\n{indent}{mirror}" + text[insert_at:]
+
           if "pluginManagement {" not in text:
               block = """pluginManagement {
               repositories {
+                  MIRROR
                   mavenCentral()
                   gradlePluginPortal()
                   google()
               }
           }
 
-          """
-              path.write_text(block + text)
-          elif "mavenCentral()" not in text.split("pluginManagement {", 1)[1].split("}", 1)[0]:
-              raise SystemExit("Flutter Gradle pluginManagement exists without Maven Central fallback")
+          """.replace("MIRROR", mirror)
+              text = block + text
+          insert_mirror("pluginManagement {")
+          insert_mirror("dependencyResolutionManagement {")
+          if "mavenCentral()" not in text:
+              raise SystemExit("Flutter Gradle repositories lack Maven Central fallback")
+          path.write_text(text)
           print(f"Configured plugin repositories in {path}")
           PY
       - name: Setup Rust
