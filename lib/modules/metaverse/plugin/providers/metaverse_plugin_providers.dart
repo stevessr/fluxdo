@@ -36,8 +36,6 @@ import '../../../../providers/secret_store_provider.dart';
 import '../../../../providers/theme_provider.dart';
 import '../../../../providers/locale_provider.dart';
 import '../../../../services/network/doh/network_settings_service.dart';
-import '../../../../services/network/core/net_core_bindings.dart';
-import '../../../../services/network/vpn_auto_toggle_service.dart';
 import '../../../../utils/link_launcher.dart';
 import '../metaverse_plugin_host.dart';
 import '../metaverse_connect_capability.dart';
@@ -47,7 +45,6 @@ import '../metaverse_package_identity.dart';
 import '../metaverse_plugin_manifest.dart';
 import '../metaverse_plugin_permission.dart';
 import '../metaverse_plugin_capabilities.dart';
-import '../metaverse_plugin_network.dart';
 import '../metaverse_plugin_store.dart';
 import '../metaverse_data_migration.dart';
 import '../metaverse_approval_change.dart';
@@ -60,6 +57,10 @@ import '../../../ldc_payment/ldc_payment_flow.dart';
 import '../ui/metaverse_connect_confirmation.dart';
 import '../ui/metaverse_confirmation_sheet.dart';
 import '../ui/metaverse_permission_list.dart';
+
+import 'metaverse_plugin_network_provider.dart';
+
+export 'metaverse_plugin_network_provider.dart';
 
 part 'metaverse_task_providers.dart';
 
@@ -84,44 +85,6 @@ final metaversePluginStoreProvider = Provider<MetaversePluginStore>((ref) {
     reservedHosts: [Uri.parse(AppConstants.baseUrl).host],
   );
 });
-
-final metaversePluginNetworkProvider = Provider<MetaversePluginNetwork>(
-  (ref) => _createPluginNetwork(ref, localDoh: false),
-);
-
-final _pluginDohNetworkProvider = Provider<MetaversePluginNetwork>(
-  (ref) => _createPluginNetwork(ref, localDoh: true),
-);
-
-MetaversePluginNetwork _createPluginNetwork(Ref ref, {required bool localDoh}) {
-  final network = MetaversePluginNetwork(
-    diagnosticNetwork: () =>
-        'VPN=${VpnAutoToggleService.instance.vpnActive} '
-        'DNS=${localDoh
-            ? 'plugin-DoH'
-            : NetworkSettingsService.instance.current.dohEnabled
-            ? 'DoH'
-            : 'system'}',
-    useNetworkCore: () =>
-        NetworkSettingsService.instance.coreService.isRunning &&
-        NetCoreBindings.instance.supportsPluginRequests,
-    lookup: (host) async {
-      final settings = NetworkSettingsService.instance;
-      if (localDoh) {
-        final addresses = await settings.resolver.resolveAll(host);
-        return [
-          ...addresses.where((a) => a.type == InternetAddressType.IPv4),
-          ...addresses.where((a) => a.type == InternetAddressType.IPv6),
-        ];
-      }
-      return settings.current.dohEnabled
-          ? settings.resolver.resolveAll(host)
-          : InternetAddress.lookup(host);
-    },
-  );
-  ref.onDispose(network.dispose);
-  return network;
-}
 
 /// 脚本引擎工厂。测试用假引擎覆盖它，就不必加载原生库。
 final metaverseScriptEngineFactoryProvider =
@@ -758,7 +721,7 @@ class MetaversePluginHosts with WidgetsBindingObserver {
       store: _ref.read(metaversePluginStoreProvider),
       codeRevision: plugin.codeRevision,
       network: _ref.read(metaversePluginNetworkProvider),
-      dohNetwork: _ref.read(_pluginDohNetworkProvider),
+      dohNetwork: _ref.read(metaversePluginDohNetworkProvider),
       canSuggestDoh: () => !NetworkSettingsService.instance.current.dohEnabled,
       engineFactory: _ref.read(metaverseScriptEngineFactoryProvider),
       delegate: _HostDelegate(_ref, plugin.manifest, worker: worker),

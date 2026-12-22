@@ -126,6 +126,8 @@ sequenceDiagram
 
 默认同时收录官方目录 [Lingyan000/fluxdo-plugins](https://github.com/Lingyan000/fluxdo-plugins) 与本 fork 目录 [stevessr/fluxdo-plugins](https://github.com/stevessr/fluxdo-plugins)；两个目录都可单独停用或移除，也可再加入其他源。支持搜索分类、更新筛选、缓存和 ETag。市场摘要、作者签名和包内权限在下载后再次核对；作者签名不代表平台认证。跨来源安装单独确认数据影响。具体发布步骤见[发布与排错](publishing-and-troubleshooting.md)。
 
+市场、恢复和地址安装在下载完整 `.fluxplugin` 包时复用应用下载列表：下载条目可见、可取消，失败或应用重启后可从已有字节续传。插件网络仍逐跳检查域名和内网地址，下载完成后按市场摘要、包内清单或资源 ZIP 结构校验；无法安装的下载包会被移除，避免重试复用同一坏文件。
+
 ## 必需能力与资源边界
 
 schema 10 起支持 `requiredFeatures`，市场索引必须与包内集合一致。宿主缺少必需能力时拒绝安装和运行，可选能力须探测后降级。能力集合由[运行时注册表](../../packages/fluxdo_plugin_runtime/lib/src/plugin_features.dart)维护。
@@ -165,7 +167,7 @@ dart run tool/pack_metaverse_plugin.dart path/to/my-plugin build/my-plugin.fluxp
 
 在「元宇宙 → 添加第三方服务 → 从文件安装」选择包，或从系统文件管理器打开 `.fluxplugin` 并选择 FluxDO。应用就绪后逐个显示安装审阅。脚本安装后需手动启用，资源包安装后即可使用。
 
-Android 文件管理器须提供读取授权和真实显示名称；Apple 平台导入结束后释放文件访问授权。Windows 便携版首次启动登记“打开方式”，Linux 安装包提供 MIME 描述和 desktop 入口。文件关联还取决于系统及文件管理器；无法直接打开时可使用应用内文件安装入口。
+Android 文件管理器须提供读取授权和真实显示名称；Android 与 Apple 平台通过系统暂存文件流式读取大资源包并限制为 96 MiB，读取完成后清理暂存文件，Apple 平台导入结束后释放文件访问授权。Windows 便携版首次启动登记“打开方式”，Linux 安装包提供 MIME 描述和 desktop 入口。文件关联还取决于系统及文件管理器；无法直接打开时可使用应用内文件安装入口。
 
 ## 与内置服务的关系
 

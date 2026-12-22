@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -9,6 +10,49 @@ import 'package:path_provider/path_provider.dart';
 import 'download_diagnostics.dart';
 import 'network/discourse_dio.dart';
 import 'public_file_channel.dart';
+
+/// 一次流式下载响应：状态码、响应头与实际字节流。
+class DownloadStreamResponse {
+  const DownloadStreamResponse({
+    required this.status,
+    required this.headers,
+    required this.body,
+  });
+
+  final int status;
+  final Map<String, String> headers;
+  final Stream<List<int>> body;
+}
+
+/// 打开一个可续传的下载流。插件包等非附件下载可注入自己的出口校验。
+typedef DownloadStreamFetcher =
+    Future<DownloadStreamResponse> Function(
+      Uri uri, {
+      int? from,
+      String? ifRange,
+      CancelToken? cancelToken,
+    });
+
+class DownloadTooLargeException implements Exception {
+  const DownloadTooLargeException();
+
+  @override
+  String toString() => '下载内容超过大小上限';
+}
+
+class DownloadChecksumException implements Exception {
+  const DownloadChecksumException();
+
+  @override
+  String toString() => '下载内容校验失败';
+}
+
+class DownloadIncompleteException implements Exception {
+  const DownloadIncompleteException();
+
+  @override
+  String toString() => '下载未完成';
+}
 
 /// 文件下载服务（单例）
 ///
@@ -21,7 +65,7 @@ class DownloadService {
 
   @visibleForTesting
   DownloadService.forTesting(Dio dio) {
-    _dio = dio;
+    _dioInstance = dio;
   }
 
   @visibleForTesting
@@ -33,15 +77,18 @@ class DownloadService {
     caseSensitive: false,
   );
 
-  late final Dio _dio;
+  Dio? _dioInstance;
+  Dio get _dio => _dioInstance ??= _createDio();
+
+  static Dio _createDio() => DiscourseDio.create(
+    receiveTimeout: const Duration(minutes: 30),
+    maxConcurrent: null, // 下载不受并发限制
+    enableCfChallenge: false, // 下载不需要 CF 验证
+  );
 
   /// 初始化下载专用 Dio 实例
   void initialize() {
-    _dio = DiscourseDio.create(
-      receiveTimeout: const Duration(minutes: 30),
-      maxConcurrent: null, // 下载不受并发限制
-      enableCfChallenge: false, // 下载不需要 CF 验证
-    );
+    _dioInstance = _createDio();
     debugPrint('[DownloadService] 初始化完成');
   }
 
@@ -50,46 +97,228 @@ class DownloadService {
   /// 最终路径由 [reserveAvailableDownload] 以 exclusive 方式预留，避免并发
   /// 下载选中同一个名称。网络数据不会直接按远端可影响的最终路径打开，避免
   /// 预留后目标被替换为符号链接时跟随链接写入目录外。
+  ///
+  /// 临时文件已有内容时使用 Range/If-Range 续传；服务端忽略 Range 或返回
+  /// 416 时从头覆盖。失败时保留预留与临时文件，由调用方决定重试或清理。
   Future<void> download({
     required String url,
     required DownloadReservation reservation,
     required void Function(int received, int total) onProgress,
     CancelToken? cancelToken,
     DownloadDiagnostics? diagnostics,
+    DownloadStreamFetcher? fetch,
+    String? ifRange,
+    String? expectedSha256,
+    int? maxBytes,
+    void Function(String? validator)? onValidator,
   }) async {
-    try {
-      diagnostics?.enter('transfer');
-      await _dio.download(
-        url,
-        reservation.temporaryPath,
-        onReceiveProgress: onProgress,
-        cancelToken: cancelToken,
-        options: Options(
-          extra: {
-            'skipCsrf': true,
-            'skipAuthCheck': true,
-            'requestTag': 'attachment-download',
-            if (diagnostics != null)
-              '_networkLogFields': {'downloadId': diagnostics.id},
-          },
-        ),
-      );
-      diagnostics?.enter('commitFile');
-      await reservation.commit();
-    } catch (error, stackTrace) {
-      try {
-        await reservation.release();
-      } catch (cleanupError, cleanupStackTrace) {
-        // 主异常交给下载调用方记录，清理异常不能覆盖它。
-        (diagnostics ?? DownloadDiagnostics(url)).failure(
-          cleanupError,
-          cleanupStackTrace,
-          fatal: false,
-          atStage: 'cleanup',
+    diagnostics?.enter('transfer');
+    final uri = Uri.tryParse(url);
+    if (uri == null) throw const FormatException('下载地址无效');
+    final cancel = cancelToken ?? CancelToken();
+    final fetcher =
+        fetch ??
+        (uri, {from, ifRange, cancelToken}) => _fetchDefault(
+          uri,
+          from: from,
+          ifRange: ifRange,
+          cancelToken: cancelToken,
+          diagnostics: diagnostics,
         );
+    final temporary = File(reservation.temporaryPath);
+    var offset = await temporary.exists() ? await temporary.length() : 0;
+    var currentValidator = ifRange;
+    var restarted = false;
+
+    while (true) {
+      final response = await fetcher(
+        uri,
+        from: offset > 0 ? offset : null,
+        ifRange: offset > 0 ? currentValidator : null,
+        cancelToken: cancel,
+      );
+      final status = response.status;
+      if (status == 416 && offset > 0 && !restarted) {
+        await _discardBody(response.body);
+        await _truncate(temporary);
+        offset = 0;
+        currentValidator = null;
+        restarted = true;
+        continue;
       }
-      Error.throwWithStackTrace(error, stackTrace);
+      if (status == 416) {
+        await _discardBody(response.body);
+        throw _badResponse(uri, status);
+      }
+      final headers = response.headers;
+      final contentRange = status == 206
+          ? _parseContentRange(headers['content-range'])
+          : null;
+      if (status == 206 &&
+          (offset <= 0 || contentRange == null || contentRange.start != offset)) {
+        await _discardBody(response.body);
+        if (!restarted) {
+          await _truncate(temporary);
+          offset = 0;
+          currentValidator = null;
+          restarted = true;
+          continue;
+        }
+        throw const FormatException('下载范围无效');
+      }
+      if (status != 200 && status != 206) {
+        await _discardBody(response.body);
+        throw _badResponse(uri, status);
+      }
+      final append = status == 206;
+      if (!append) offset = 0;
+      final total = append
+          ? contentRange!.total ?? -1
+          : _contentLength(headers) ?? -1;
+      final headerValidator = headers['etag'] ?? headers['last-modified'];
+      final nextValidator =
+          headerValidator ?? (append ? currentValidator : null);
+      if (nextValidator != currentValidator) {
+        currentValidator = nextValidator;
+        onValidator?.call(currentValidator);
+      }
+
+      final sink = await temporary.open(
+        mode: append ? FileMode.writeOnlyAppend : FileMode.writeOnly,
+      );
+      var received = append ? offset : 0;
+      try {
+        try {
+          await for (final chunk in response.body) {
+            if (cancel.isCancelled) throw cancel.cancelError!;
+            if (maxBytes != null && received + chunk.length > maxBytes) {
+              throw const DownloadTooLargeException();
+            }
+            await sink.writeFrom(chunk);
+            received += chunk.length;
+            if (total > 0 && received > total) {
+              throw const FormatException('下载大小超出声明');
+            }
+            diagnostics?.receivedBytes = received;
+            diagnostics?.totalBytes = total > 0 ? total : null;
+            onProgress(received, total > 0 ? total : 0);
+          }
+          await sink.flush();
+        } on DioException {
+          rethrow;
+        } on DownloadTooLargeException {
+          rethrow;
+        } on FormatException {
+          rethrow;
+        } on FileSystemException catch (error, stackTrace) {
+          throw DioException(
+            requestOptions: RequestOptions(path: url),
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
+      } finally {
+        await sink.close();
+      }
+      if (total > 0 && received < total) {
+        throw const DownloadIncompleteException();
+      }
+      break;
     }
+
+    if (expectedSha256 != null) {
+      final digest = await sha256
+          .bind(temporary.openRead())
+          .first;
+      if (digest.toString().toLowerCase() != expectedSha256.toLowerCase()) {
+        await _truncate(temporary);
+        throw const DownloadChecksumException();
+      }
+    }
+    diagnostics?.enter('commitFile');
+    await reservation.commit();
+  }
+
+  Future<DownloadStreamResponse> _fetchDefault(
+    Uri uri, {
+    int? from,
+    String? ifRange,
+    CancelToken? cancelToken,
+    DownloadDiagnostics? diagnostics,
+  }) async {
+    final response = await _dio.get<ResponseBody>(
+      uri.toString(),
+      cancelToken: cancelToken,
+      options: Options(
+        responseType: ResponseType.stream,
+        // 3xx 交给重定向拦截器继续校验；416 交给续传逻辑重新开始。
+        validateStatus: (status) =>
+            status != null && (status == 416 || status < 400),
+        headers: {
+          HttpHeaders.acceptEncodingHeader: 'identity',
+          if (from != null) HttpHeaders.rangeHeader: 'bytes=$from-',
+          if (from != null && ifRange != null)
+            HttpHeaders.ifRangeHeader: ifRange,
+        },
+        extra: {
+          'skipCsrf': true,
+          'skipAuthCheck': true,
+          'requestTag': 'attachment-download',
+          if (diagnostics != null)
+            '_networkLogFields': {'downloadId': diagnostics.id},
+        },
+      ),
+    );
+    final body = response.data;
+    if (body == null) {
+      throw _badResponse(uri, response.statusCode ?? 0);
+    }
+    return DownloadStreamResponse(
+      status: response.statusCode ?? 0,
+      headers: {
+        for (final entry in response.headers.map.entries)
+          entry.key.toLowerCase(): entry.value.join(', '),
+      },
+      body: body.stream,
+    );
+  }
+
+  static DioException _badResponse(Uri uri, int status) => DioException.badResponse(
+    statusCode: status,
+    requestOptions: RequestOptions(path: uri.toString()),
+    response: Response<dynamic>(
+      requestOptions: RequestOptions(path: uri.toString()),
+      statusCode: status,
+    ),
+  );
+
+  static int? _contentLength(Map<String, String> headers) =>
+      int.tryParse(headers['content-length'] ?? '');
+
+  static ({int start, int end, int? total})? _parseContentRange(String? raw) {
+    if (raw == null) return null;
+    final match = RegExp(
+      r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$',
+    ).firstMatch(raw.trim());
+    if (match == null) return null;
+    final start = int.tryParse(match.group(1)!);
+    final end = int.tryParse(match.group(2)!);
+    if (start == null || end == null || end < start) return null;
+    final total = match.group(3) == '*' ? null : int.tryParse(match.group(3)!);
+    if (match.group(3) != '*' && (total == null || total <= end)) return null;
+    return (start: start, end: end, total: total);
+  }
+
+  static Future<void> _discardBody(Stream<List<int>> body) async {
+    try {
+      await body.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel();
+    } catch (_) {}
+  }
+
+  static Future<void> _truncate(File file) async {
+    try {
+      await file.writeAsBytes(const [], flush: false);
+    } catch (_) {}
   }
 
   /// 通过 HEAD 请求从 Content-Disposition 获取原始文件名
@@ -343,6 +572,81 @@ class DownloadService {
     );
   }
 
+  static final RegExp _temporaryPartName = RegExp(
+    r'^\.fluxdo-download-[0-9a-f]{32}\.part$',
+  );
+
+  /// 恢复失败或中断下载留下的预留与临时文件，用于继续 Range 续传。
+  static DownloadReservation? restoreReservation({
+    required Directory directory,
+    required String savePath,
+    required String temporaryPath,
+    required String reservationMarker,
+  }) {
+    try {
+      final canonicalDirectory = p.normalize(
+        directory.resolveSymbolicLinksSync(),
+      );
+      if (!p.isAbsolute(savePath) || !p.isAbsolute(temporaryPath)) return null;
+      final save = p.normalize(savePath);
+      final temporary = p.normalize(temporaryPath);
+      if (!p.equals(p.dirname(save), canonicalDirectory) ||
+          !p.equals(p.dirname(temporary), canonicalDirectory) ||
+          !_temporaryPartName.hasMatch(p.basename(temporary))) {
+        return null;
+      }
+      if (FileSystemEntity.typeSync(save, followLinks: false) !=
+              FileSystemEntityType.file ||
+          FileSystemEntity.typeSync(temporary, followLinks: false) !=
+              FileSystemEntityType.file) {
+        return null;
+      }
+      if (File(save).readAsStringSync() != reservationMarker) return null;
+      return DownloadReservation._(
+        requestedFileName: p.basename(save),
+        reservationMarker: reservationMarker,
+        reservedFile: File(save),
+        temporaryFile: File(temporary),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 丢弃某个失败记录遗留的临时文件与匹配的占位文件。
+  static Future<void> discardPartialDownload({
+    required Directory directory,
+    required String savePath,
+    String? temporaryPath,
+    String? reservationMarker,
+  }) async {
+    try {
+      final canonicalDirectory = p.normalize(
+        directory.resolveSymbolicLinksSync(),
+      );
+      bool directChild(String path) =>
+          p.isAbsolute(path) &&
+          p.equals(p.dirname(p.normalize(path)), canonicalDirectory);
+      if (temporaryPath != null &&
+          directChild(temporaryPath) &&
+          _temporaryPartName.hasMatch(p.basename(temporaryPath))) {
+        final temp = File(temporaryPath);
+        if (FileSystemEntity.typeSync(temp.path, followLinks: false) ==
+            FileSystemEntityType.file) {
+          await temp.delete();
+        }
+      }
+      if (directChild(savePath) && reservationMarker != null) {
+        final save = File(savePath);
+        if (FileSystemEntity.typeSync(save.path, followLinks: false) ==
+                FileSystemEntityType.file &&
+            await save.readAsString() == reservationMarker) {
+          await save.delete();
+        }
+      }
+    } catch (_) {}
+  }
+
   static String _randomToken() {
     final random = Random.secure();
     return List.generate(
@@ -372,6 +676,7 @@ class DownloadReservation {
 
   String get savePath => _reservedFile.path;
   String get temporaryPath => _temporaryFile.path;
+  String get reservationMarker => _reservationMarker;
 
   /// 通过同文件系统 rename 直接替换占位项，不暴露目标路径为空的窗口。
   Future<void> commit() async {

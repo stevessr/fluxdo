@@ -11,6 +11,12 @@ import '../services/local_notification_service.dart';
 class S {
   S._();
 
+  /// 后台任务没有 Navigator 上下文时返回 null，避免强制解包崩溃。
+  static AppLocalizations? get maybeCurrent {
+    final context = navigatorKey.currentContext;
+    return context == null ? null : Translations.of(context);
+  }
+
   static AppLocalizations get current {
     final context = navigatorKey.currentContext;
     assert(context != null, 'navigatorKey.currentContext is null');

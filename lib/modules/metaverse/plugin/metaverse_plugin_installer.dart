@@ -183,7 +183,7 @@ class MetaversePluginInstaller {
     return (ui: ui, script: script);
   }
 
-  /// 远程清单分发脚本，.fluxplugin 地址分发完整插件包。
+  /// 远程清单分发脚本；完整 .fluxplugin 包通过下载列表下载后交给 [importBundle]。
   Future<MetaversePluginPackage> fetch(String manifestUrl) async {
     final source = Uri.tryParse(manifestUrl.trim());
     if (source == null || source.scheme != 'https' || source.host.isEmpty) {
@@ -191,13 +191,7 @@ class MetaversePluginInstaller {
     }
     try {
       if (source.path.toLowerCase().endsWith('.fluxplugin')) {
-        final response = await _network.downloadResource(
-          source, maxBytes: MetaverseResourceArchive.maxBytes,
-        );
-        if (response.status != 200) {
-          throw MetaversePluginInstallException('下载失败（HTTP ${response.status}）');
-        }
-        return await importBundle(Stream.value(response.bytes), source: source.toString());
+        throw const MetaversePluginInstallException('完整插件包须通过下载列表下载');
       }
       final Object? json;
       try {

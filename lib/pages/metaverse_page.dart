@@ -12,6 +12,7 @@ import '../modules/metaverse/market/metaverse_market_provider.dart';
 import '../modules/metaverse/market/metaverse_update_provider.dart';
 import '../modules/metaverse/core/metaverse_service.dart';
 import '../modules/metaverse/metaverse_registry.dart';
+import '../modules/metaverse/plugin/metaverse_plugin_downloader.dart';
 import '../modules/metaverse/plugin/metaverse_plugin_installer.dart';
 import '../modules/metaverse/plugin/providers/metaverse_plugin_providers.dart';
 import '../modules/metaverse/plugin/ui/metaverse_plugin_dialogs.dart';
@@ -139,7 +140,9 @@ class _MetaversePageState extends ConsumerState<MetaversePage> {
       final choice = await showMetaversePluginPicker(context);
       if (choice == null || !mounted) return;
       if (choice.url case final String address) {
-        package = await installer.fetch(address);
+        package = await ref
+            .read(metaversePluginDownloaderProvider)
+            .fetch(address);
       } else {
         final file = await FilePicker.pickFile();
         if (file == null) return;

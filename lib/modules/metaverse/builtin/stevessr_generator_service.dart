@@ -13,6 +13,7 @@ import '../../../services/account_manager.dart';
 import '../../../services/toast_service.dart';
 import '../../../utils/dialog_utils.dart';
 import '../core/metaverse_service.dart';
+import '../plugin/metaverse_plugin_downloader.dart';
 import '../plugin/metaverse_plugin_installer.dart';
 import '../plugin/metaverse_plugin_store.dart';
 import '../plugin/providers/metaverse_plugin_providers.dart';
@@ -133,7 +134,7 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
   static Future<Future<Uint8List> Function(String)?> _assetLoader(BuildContext context) async {
     final container = ProviderScope.containerOf(context, listen: false);
     final store = container.read(metaversePluginStoreProvider);
-    final resources = await _ensureResources(context, container, store);
+    final resources = await _ensureResources(context, container);
     final revision = resources?.codeRevision;
     if (revision == null || !context.mounted) return null;
     final unavailable = context.l10n.metaverse_stevessrResourcesRequired;
@@ -146,7 +147,6 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
   static Future<InstalledMetaversePlugin?> _ensureResources(
     BuildContext context,
     ProviderContainer container,
-    MetaversePluginStore store,
   ) async {
     final controller = container.read(metaversePluginsProvider.notifier);
     final installed = controller.byId(resourcePluginId);
@@ -175,17 +175,10 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
         await controller.setEnabled(resourcePluginId, enabled: true);
         return controller.byId(resourcePluginId);
       }
-      final installer = MetaversePluginInstaller(
-        network: container.read(metaversePluginNetworkProvider),
-        reservedHosts: store.reservedHosts,
-      );
-      final progress = ToastService.showDownload('stevessr-resources.fluxplugin');
       final MetaversePluginPackage package;
-      try {
-        package = await installer.fetch(_resourceUrl);
-      } finally {
-        progress.dismiss();
-      }
+      package = await container
+          .read(metaversePluginDownloaderProvider)
+          .fetch(_resourceUrl);
       if (!context.mounted) return null;
       if (!package.manifest.isResourcePack || package.manifest.id != resourcePluginId) {
         throw const MetaversePluginInstallException('StevesSR 资源插件身份不匹配');

@@ -445,6 +445,203 @@ class MetaversePluginNetwork {
     throw const MetaversePluginCallException('下载重定向次数过多');
   }
 
+  /// 流式下载发布附件，支持 Range 续传并逐跳重新校验地址。
+  Future<({int status, Map<String, String> headers, Stream<List<int>> body})>
+  downloadResourceStream(
+    Uri uri, {
+    required int maxBytes,
+    int? from,
+    String? ifRange,
+    CancelToken? cancelToken,
+    void Function()? checkActive,
+  }) async {
+    var current = uri;
+    for (var hop = 0; hop < 6; hop++) {
+      checkActive?.call();
+      final target = await _checkTarget(current, null);
+      final agent = await AppConstants.getUserAgent();
+      checkActive?.call();
+      final opened = await _openRaw(
+        current,
+        target: target,
+        method: 'GET',
+        headers: {
+          'User-Agent': agent,
+          'Accept-Encoding': 'identity',
+          if (from != null) 'Range': 'bytes=$from-',
+          if (from != null && ifRange != null) 'If-Range': ifRange,
+        },
+        body: null,
+        cancelToken: cancelToken,
+        receiveTimeout: const Duration(minutes: 30),
+      );
+      final response = opened.response;
+      final status = response.statusCode ?? 0;
+      final headers = {
+        for (final entry in response.headers.map.entries)
+          if (entry.key.toLowerCase() != 'set-cookie')
+            entry.key.toLowerCase(): entry.value.join(', '),
+      };
+      checkActive?.call();
+      if (status >= 300 && status < 400 && status != 304) {
+        final location = headers['location'];
+        await _discardResponse(response);
+        opened.close();
+        if (location == null) {
+          throw const MetaversePluginCallException('下载重定向缺少地址');
+        }
+        current = current.resolve(location);
+        continue;
+      }
+      final data = response.data;
+      if (data == null) {
+        opened.close();
+        throw const MetaversePluginCallException('读取响应失败');
+      }
+      return (
+        status: status,
+        headers: headers,
+        body: _limitStream(data.stream, maxBytes, opened.cancel, opened.close),
+      );
+    }
+    throw const MetaversePluginCallException('下载重定向次数过多');
+  }
+
+  Future<
+    ({
+      Response<ResponseBody> response,
+      CancelToken cancel,
+      void Function() close,
+    })
+  >
+  _openRaw(
+    Uri uri, {
+    required _PluginTarget target,
+    required String method,
+    required Map<String, String> headers,
+    required Object? body,
+    CancelToken? cancelToken,
+    ProgressCallback? onSendProgress,
+    Duration? transferTimeout,
+    Duration? receiveTimeout,
+  }) async {
+    final pins = target.pins;
+    final core = useNetworkCore?.call() == true;
+    if (!core && target.directError != null) {
+      throw MetaversePluginCallException(target.directError!);
+    }
+    final client = core ? _coreDio! : _dio ?? _createDio(pins);
+    final ownsClient = !core && _dio == null;
+    if (ownsClient) _directClients.add(client);
+    var closed = false;
+    void close() {
+      if (closed) return;
+      closed = true;
+      if (ownsClient) {
+        _directClients.remove(client);
+        client.close(force: true);
+      }
+    }
+
+    final cancel = cancelToken ?? CancelToken();
+    final Response<ResponseBody> response;
+    final route = diagnosticNetwork?.call();
+    try {
+      response = await client.requestUri<ResponseBody>(
+        uri,
+        data: body,
+        cancelToken: cancel,
+        onSendProgress: onSendProgress,
+        options: Options(
+          method: method,
+          followRedirects: false,
+          validateStatus: (_) => true,
+          extra: {'pinnedAddresses': pins.map((a) => a.address).toList()},
+          headers: {
+            if (!headers.keys.any((name) => name.toLowerCase() == 'user-agent'))
+              'User-Agent': AppConstants.userAgent,
+            ...headers,
+          },
+          responseType: ResponseType.stream,
+          sendTimeout: transferTimeout,
+          receiveTimeout: receiveTimeout ?? transferTimeout,
+        ),
+      );
+    } on DioException catch (error) {
+      close();
+      if (route != null) {
+        final v4 = pins
+            .where((a) => a.type == InternetAddressType.IPv4)
+            .length;
+        final destinations =
+            core && error.type == DioExceptionType.connectionTimeout
+            ? ' resolvedV4=${target.resolvedV4} filteredV4=${target.filteredV4} candidates=${pins.map((a) => a.address).join(',')} ${await androidRouteSnapshot(pins)}'
+                  .trimRight()
+            : '';
+        NetworkLogger.log(
+          '[插件网络] ${uri.host} ${error.type.name} $route '
+          'transport=${core ? 'core' : 'io'} IPv4=$v4 IPv6=${pins.length - v4} fakeIp=${target.fakeIpCount}$destinations',
+          level: 'warning',
+        );
+      }
+      if (error.error case final MetaversePluginCallException denied) {
+        throw denied;
+      }
+      if (method == 'GET' && body == null && headers.isEmpty && pins.isNotEmpty) {
+        final ipv6Timeout =
+            error.type == DioExceptionType.connectionTimeout &&
+            pins.every((a) => a.type == InternetAddressType.IPv6);
+        final fakeIpFailure =
+            error.type == DioExceptionType.connectionError &&
+            target.fakeIpCount == pins.length;
+        if (ipv6Timeout || fakeIpFailure) {
+          throw MetaverseDnsRetryException(uri.host, error.type);
+        }
+      }
+      throw MetaversePluginCallException('网络请求失败: ${error.type.name}');
+    } catch (_) {
+      close();
+      rethrow;
+    }
+    return (response: response, cancel: cancel, close: close);
+  }
+
+  static Stream<List<int>> _limitStream(
+    Stream<List<int>> source,
+    int maxBytes,
+    CancelToken cancel,
+    void Function() close,
+  ) async* {
+    var total = 0;
+    try {
+      await for (final chunk in source) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          cancel.cancel();
+          throw const MetaversePluginCallException('响应过大');
+        }
+        yield chunk;
+      }
+    } on MetaversePluginCallException {
+      rethrow;
+    } catch (_) {
+      if (cancel.isCancelled) {
+        throw cancel.cancelError ?? const MetaversePluginCallException('下载已取消');
+      }
+      throw const MetaversePluginCallException('读取响应失败');
+    } finally {
+      close();
+    }
+  }
+
+  static Future<void> _discardResponse(Response<ResponseBody> response) async {
+    try {
+      await response.data?.stream
+          .listen((_) {}, onError: (Object _, StackTrace _) {})
+          .cancel();
+    } catch (_) {}
+  }
+
   /// 校验目标地址；[allowedHosts] 为 null 时只做协议与内网检查。
   Future<_PluginTarget> _checkTarget(
     Uri uri,

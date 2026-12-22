@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../l10n/s.dart';
 import '../../../../services/toast_service.dart';
 import '../../market/metaverse_market_provider.dart';
+import '../metaverse_plugin_downloader.dart';
 import '../metaverse_plugin_installer.dart';
 import '../metaverse_plugin_manifest.dart';
 import '../metaverse_plugin_store.dart';
@@ -62,7 +63,7 @@ class _RestoreState extends ConsumerState<MetaverseRestorePage> {
             .download(entry);
       } else if (Uri.parse(source).path.endsWith('/plugin.json') ||
           Uri.parse(source).path.toLowerCase().endsWith('.fluxplugin')) {
-        package = await installer.fetch(source);
+        package = await ref.read(metaversePluginDownloaderProvider).fetch(source);
       } else {
         if (!mounted) return;
         throw StateError(context.l10n.metaverse_restoreSourceRequired);

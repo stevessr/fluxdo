@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fluxdo_plugin_runtime/fluxdo_plugin_runtime.dart';
 
 import '../../../providers/theme_provider.dart';
+import '../plugin/metaverse_plugin_downloader.dart';
 import '../plugin/metaverse_plugin_installer.dart';
 import '../plugin/metaverse_resource_archive.dart';
 import '../plugin/providers/metaverse_plugin_providers.dart';
@@ -253,28 +254,22 @@ class MetaverseMarketController extends Notifier<MetaverseMarketState> {
     if (!entry.compatible) {
       throw const MetaversePluginInstallException('插件需要其他版本的 SDK');
     }
-    final network = ref.read(metaversePluginNetworkProvider);
-    final response = await network.downloadResource(
-      Uri.parse(entry.packageUrl),
-      maxBytes: entry.isResourcePack
-          ? MetaverseResourceArchive.maxBytes
-          : MetaversePluginInstaller.maxBundleBytes,
-    );
-    if (response.status != 200) {
-      throw MetaversePluginInstallException('下载失败（HTTP ${response.status}）');
-    }
-    final package =
-        await MetaversePluginInstaller(
-          network: network,
-          reservedHosts: ref.read(metaversePluginStoreProvider).reservedHosts,
-        ).importBundle(
-          Stream.value(response.bytes),
+    final result = await ref
+        .read(metaversePluginDownloaderProvider)
+        .downloadBundle(
+          uri: Uri.parse(entry.packageUrl),
           source: entry.source.id,
+          fileName: MetaversePluginDownloader.packageFileName(
+            entry.packageUrl,
+            fallback: '${entry.id}-${entry.version}.fluxplugin',
+          ),
+          maxBytes: entry.isResourcePack
+              ? MetaverseResourceArchive.maxBytes
+              : MetaversePluginInstaller.maxBundleBytes,
           expectedDigest: entry.sha256,
+          accept: entry.matchesPackage,
+          rejectMessage: '插件包身份或版本与市场记录不匹配',
         );
-    if (!entry.matchesPackage(package)) {
-      throw const MetaversePluginInstallException('插件包身份或版本与市场记录不匹配');
-    }
-    return (package: package, bytes: response.bytes);
+    return result;
   }
 }
