@@ -226,8 +226,15 @@ void _engineMain((SendPort, Duration, int) options) {
       engine.evaluateJavascript(code, sourceUrl: name).release();
       engine.drainMicrotasks();
     } catch (exception) {
-      error = exception.toString();
-      if (exception is JSException) exception.value.release();
+      if (exception is JSException) {
+        final value = exception.value;
+        // QuickJS 在构造 OOM Error 对象也失败时会抛出 JS_NULL，无法从异常文本识别。
+        final outOfMemory = value.isNull && _memoryLimitReached(engine);
+        error = outOfMemory ? 'out of memory' : exception.toString();
+        value.release();
+      } else {
+        error = exception.toString();
+      }
     }
     final String? fatal;
     // 原生计时与 Dart Stopwatch 在不同平台的精度不同，不能靠二次计时猜测中断。
@@ -249,4 +256,11 @@ void _engineMain((SendPort, Duration, int) options) {
     host.send(['done', sequence, error]);
   });
   host.send(['ready', commands.sendPort, engine.interruptHandle]);
+}
+
+bool _memoryLimitReached(JSRuntime runtime) {
+  final usage = runtime.memoryUsage;
+  return usage.mallocLimit > 0 &&
+      (usage.mallocSize >= usage.mallocLimit ||
+          usage.mallocSize + usage.mallocLimit ~/ 16 >= usage.mallocLimit);
 }

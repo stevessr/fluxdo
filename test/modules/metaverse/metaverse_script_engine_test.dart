@@ -84,6 +84,20 @@ Future<void> main() async {
       expect((messages.single as Map)['message'], 'alive');
     });
 
+    test('脚本抛出 null 不误判为内存上限', () async {
+      await expectLater(
+        engine.evaluate('throw null'),
+        throwsA(
+          isA<MetaverseScriptException>().having(
+            (e) => e.message,
+            'message',
+            isNot(contains('内存')),
+          ),
+        ),
+      );
+      await engine.evaluate('1');
+    });
+
     test('前导脚本不留下可直接联网的全局对象', () async {
       await engine.evaluate(
         'console.log(typeof fetch, typeof XMLHttpRequest, typeof require)',
