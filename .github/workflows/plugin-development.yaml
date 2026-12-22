@@ -137,10 +137,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        # macos-latest 为 arm64，GitHub 托管容量紧张会取消排队任务；
+        # portable-runtime 使用 Intel 标签保证回归能分配到 Runner。
+        os: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    # macOS ARM 首次资源构建约需 17 分钟，为测试与清理保留独立余量。
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 20 }}
+    # macOS 首次资源构建耗时较长，为测试与清理保留独立余量。
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 30 || 20 }}
     steps:
       - uses: actions/checkout@v4
         with:
