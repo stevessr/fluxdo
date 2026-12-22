@@ -559,25 +559,38 @@ jobs:
           ls -lh nightly/
 
       - name: Create or update nightly release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: nightly
-          target_commitish: ${{ github.sha }}
-          name: Fluxdo Nightly
-          prerelease: true
-          make_latest: false
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: nightly/*.apk
-          body: |
-            Automatically built Android APKs for FluxDO and standalone components.
-            The generator APK is updated independently by the StevesSR Generator Nightly workflow.
-
-            Commit: `${{ github.sha }}`
-            Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            Individual architectures are updated when they are built.
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$(cat <<'EOF'
+          Automatically built Android APKs for FluxDO and standalone components.
+          The generator APK is updated independently by the StevesSR Generator Nightly workflow.
+
+          Commit: `${{ github.sha }}`
+          Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          Individual architectures are updated when they are built.
+          EOF
+          )"
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly nightly/*.apk \
+              --target "${GITHUB_SHA}" \
+              --title "Fluxdo Nightly" \
+              --prerelease \
+              --latest=false \
+              --notes "${notes}"
+            exit 0
+          fi
+          for apk in nightly/*.apk; do
+            gh release upload nightly "${apk}" --clobber
+          done
+          # 默认 token 在部分仓库无法 PATCH release（403 Resource not accessible by integration），
+          # 产物上传与 nightly 标签移动不依赖该更新接口。
+          gh release edit nightly \
+            --target "${GITHUB_SHA}" \
+            --notes "${notes}" 2>/dev/null || \
+            echo "::warning::无法通过默认 token 更新 nightly release 元数据，已继续发布 APK"
 
       # target_commitish only creates the tag; move an existing nightly tag too.
       - name: Point nightly tag to this build
