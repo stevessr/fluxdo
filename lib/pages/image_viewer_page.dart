@@ -869,24 +869,35 @@ class _ImageViewerPageState extends ConsumerState<ImageViewerPage>
     );
   }
 
+  // 同一次查看会话固定解码规格；窗口 resize 只改变绘制布局，
+  // 不更换 ResizeImageKey，也不打断当前原图或相邻预解码。
+  int? _viewerDecodeExtent;
+  final Map<(String, DownloadPriority), ResizeImage> _viewerProviders = {};
+
   /// 预览仍限制在屏幕长边的三倍以内。大图放大后单独解码可见区域。
   ResizeImage _clampedViewerProvider(
     String url, {
     DownloadPriority priority = DownloadPriority.high,
     Future<void>? decodeAfter,
   }) {
-    final longestPx = _viewerMaxDimension;
-    return ResizeImage(
-      discourseImageProvider(
-        url,
-        bucket: BlobImageCache.originalBucket,
-        // 用户主动点开的大图,插到所有预建/预取前面
-        priority: priority,
-        decodeAfter: decodeAfter,
+    final longestPx = _viewerDecodeExtent ??=
+        (View.of(context).physicalSize.longestSide * 3)
+            .clamp(2048.0, 8192.0)
+            .round();
+    return _viewerProviders.putIfAbsent(
+      (url, priority),
+      () => ResizeImage(
+        discourseImageProvider(
+          url,
+          bucket: BlobImageCache.originalBucket,
+          // 用户主动点开的大图,插到所有预建/预取前面
+          priority: priority,
+          decodeAfter: decodeAfter,
+        ),
+        width: longestPx,
+        height: longestPx,
+        policy: ResizeImagePolicy.fit,
       ),
-      width: longestPx,
-      height: longestPx,
-      policy: ResizeImagePolicy.fit,
     );
   }
 
