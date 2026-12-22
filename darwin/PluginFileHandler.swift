@@ -42,6 +42,10 @@ final class PluginFileHandler {
     case staleBinding
   }
 
+  private enum ReadError: Error {
+    case tooLarge(Int)
+  }
+
   /// 保护 records / pending / channel 绑定代次的串行状态队列。
   private let stateQueue = DispatchQueue(label: "com.fluxdo.plugin-files.state")
   /// 支持并发读取同一或多个插件文件，各读者独立持有引用计数。
@@ -50,6 +54,9 @@ final class PluginFileHandler {
     attributes: .concurrent
   )
   private let maxBytes = 2 * 1024 * 1024
+  private let scriptLimitMiB = 2
+  private let archiveLimitMiB = 96
+  private let zipHeader = Data([0x50, 0x4B, 0x03, 0x04])
 
   private var currentChannel: FlutterMethodChannel?
   private var bindingGeneration: UInt64 = 0
@@ -246,7 +253,8 @@ final class PluginFileHandler {
       }
       result(nil)
 
-    case "readFile":
+    case "readFile", "copyFileToCache":
+      let copyToCache = call.method == "copyFileToCache"
       let parsed = Self.extractTokenAndURI(from: call.arguments)
       let plan: ReadPlan = stateQueue.sync {
         guard generation == bindingGeneration else { return .staleBinding }
@@ -281,18 +289,28 @@ final class PluginFileHandler {
       case .invalidURI:
         result(FlutterError(code: "invalid_uri", message: "Invalid plugin file URI", details: nil))
       case .managed(let record):
-        readFileBytes(from: record.originalURL, result: result) { [weak self] in
+        let finished: () -> Void = { [weak self] in
           self?.stateQueue.async {
             guard let self else { return }
             record.activeReaders = max(0, record.activeReaders - 1)
             self.cleanupIfUnreferencedLocked(record)
           }
         }
+        if copyToCache {
+          copyFileToCache(from: record.originalURL, result: result, onFinished: finished)
+        } else {
+          readFileBytes(from: record.originalURL, result: result, onFinished: finished)
+        }
       case .adHoc(let url, let scoped):
-        readFileBytes(from: url, result: result) {
+        let finished: () -> Void = {
           if scoped {
             url.stopAccessingSecurityScopedResource()
           }
+        }
+        if copyToCache {
+          copyFileToCache(from: url, result: result, onFinished: finished)
+        } else {
+          readFileBytes(from: url, result: result, onFinished: finished)
         }
       }
 
@@ -327,6 +345,88 @@ final class PluginFileHandler {
       } catch {
         DispatchQueue.main.async {
           result(FlutterError(code: "plugin_file_read", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
+
+  /// 把系统授权文件复制到应用临时目录，交给 Dart 侧按流读取后删除。
+  /// ZIP 资源包最多 96 MiB，其余脚本包仍限制 2 MiB。
+  private func copyFileToCache(
+    from url: URL,
+    result: @escaping FlutterResult,
+    onFinished: @escaping () -> Void
+  ) {
+    readerQueue.async {
+      defer { onFinished() }
+      let manager = FileManager.default
+      let temporary = manager.temporaryDirectory.appendingPathComponent(
+        "fluxdo-plugin-\(UUID().uuidString).fluxplugin"
+      )
+      guard manager.createFile(
+        atPath: temporary.path,
+        contents: nil,
+        attributes: [.posixPermissions: 0o600]
+      ) else {
+        DispatchQueue.main.async {
+          result(FlutterError(
+            code: "plugin_file_read",
+            message: "无法创建插件临时文件",
+            details: nil
+          ))
+        }
+        return
+      }
+      var output: FileHandle?
+      do {
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var prefix = Data()
+        while prefix.count < zipHeader.count,
+              let chunk = try input.read(upToCount: zipHeader.count - prefix.count),
+              !chunk.isEmpty {
+          prefix.append(chunk)
+        }
+        let limitMiB = prefix == zipHeader ? archiveLimitMiB : scriptLimitMiB
+        let limit = limitMiB * 1024 * 1024
+        var total = prefix.count
+        if total > limit {
+          throw ReadError.tooLarge(limitMiB)
+        }
+        let handle = try FileHandle(forWritingTo: temporary)
+        output = handle
+        if !prefix.isEmpty {
+          try handle.write(contentsOf: prefix)
+        }
+        while let chunk = try input.read(upToCount: min(8192, limit - total + 1)),
+              !chunk.isEmpty {
+          guard chunk.count <= limit - total else {
+            throw ReadError.tooLarge(limitMiB)
+          }
+          try handle.write(contentsOf: chunk)
+          total += chunk.count
+        }
+        try handle.close()
+        DispatchQueue.main.async { result(temporary.path) }
+      } catch ReadError.tooLarge(let limitMiB) {
+        try? output?.close()
+        try? manager.removeItem(at: temporary)
+        DispatchQueue.main.async {
+          result(FlutterError(
+            code: "plugin_file_size",
+            message: "Plugin file exceeds \(limitMiB) MiB",
+            details: nil
+          ))
+        }
+      } catch {
+        try? output?.close()
+        try? manager.removeItem(at: temporary)
+        DispatchQueue.main.async {
+          result(FlutterError(
+            code: "plugin_file_read",
+            message: error.localizedDescription,
+            details: nil
+          ))
         }
       }
     }
