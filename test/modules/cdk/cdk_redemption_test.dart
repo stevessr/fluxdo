@@ -204,9 +204,15 @@ void main() {
       score: 88,
     );
     SharedPreferences.setMockInitialValues({
-      CdkUserInfoNotifier.enabledKey: true,
-      'cdk_user_info': jsonEncode(userInfo.toJson()),
-      CdkUserInfoNotifier.cachedUsernameKey: 'alice',
+      CdkUserInfoNotifier.scopedKey(CdkUserInfoNotifier.enabledKey, 'alice'):
+          true,
+      CdkUserInfoNotifier.scopedKey('cdk_user_info', 'alice'): jsonEncode(
+        userInfo.toJson(),
+      ),
+      CdkUserInfoNotifier.scopedKey(
+        CdkUserInfoNotifier.cachedUsernameKey,
+        'alice',
+      ): 'alice',
     });
     final prefs = await SharedPreferences.getInstance();
     final pending = Completer<CdkUserInfo?>();
@@ -386,7 +392,15 @@ void main() {
     );
     await Future<void>.delayed(Duration.zero);
     expect(mismatchClient.active.value, isFalse);
-    expect(prefs.getString(CdkUserInfoNotifier.cachedUsernameKey), isNull);
+    expect(
+      prefs.getString(
+        CdkUserInfoNotifier.scopedKey(
+          CdkUserInfoNotifier.cachedUsernameKey,
+          'alice',
+        ),
+      ),
+      isNull,
+    );
   });
 
   test('同一账号刷新资料不销毁在途客户端，停用 CDK 服务时立即撤下客户端', () async {
@@ -638,8 +652,19 @@ void main() {
     await staleRefresh;
     await Future<void>.delayed(Duration.zero);
 
-    expect(prefs.getString(CdkUserInfoNotifier.cachedUsernameKey), 'alice');
-    expect(prefs.getString('cdk_user_info'), isNotNull);
+    expect(
+      prefs.getString(
+        CdkUserInfoNotifier.scopedKey(
+          CdkUserInfoNotifier.cachedUsernameKey,
+          'alice',
+        ),
+      ),
+      'alice',
+    );
+    expect(
+      prefs.getString(CdkUserInfoNotifier.scopedKey('cdk_user_info', 'alice')),
+      isNotNull,
+    );
     expect(notifier.isLiveVerifiedFor('alice'), isTrue);
     expect(container.read(cdkUserInfoProvider).value?.username, 'alice');
     expect(container.read(cdkUserInfoProvider).hasError, isFalse);

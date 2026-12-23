@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:app_icons/app_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../l10n/s.dart';
 import '../../ldc_reward/ldc_reward.dart';
@@ -48,19 +49,15 @@ abstract class _LinuxDoBalanceService extends MetaverseService {
     required VoidCallback onReauthorize,
   });
 
-  /// 当前账号作用域下的开关键；未登录时退回全局键（授权流程本身要求登录）。
-  String _scopedEnabledKey(ProviderContainer container) {
-    final username = container.read(currentUserProvider).value?.username;
-    if (username == null || username.isEmpty) return enabledKey;
-    return AccountManager.accountScopedKey(enabledKey, username);
-  }
+  /// 读取当前账号作用域下的启用状态；未登录时退回全局键。
+  bool isEnabledWith(SharedPreferences prefs, String? username);
 
   @override
-  bool isEnabled(ProviderContainer container) =>
-      container
-          .read(sharedPreferencesProvider)
-          .getBool(_scopedEnabledKey(container)) ??
-      false;
+  bool isEnabled(ProviderContainer container) {
+    final prefs = container.read(sharedPreferencesProvider);
+    final username = container.read(currentUserProvider).value?.username;
+    return isEnabledWith(prefs, username);
+  }
 
   @override
   Future<bool> enable(BuildContext context, ProviderContainer container) async {
@@ -136,6 +133,10 @@ class LdcMetaverseService extends _LinuxDoBalanceService {
 
   @override
   String get enabledKey => LdcUserInfoNotifier.enabledKey;
+
+  @override
+  bool isEnabledWith(SharedPreferences prefs, String? username) =>
+      LdcUserInfoNotifier.isEnabled(prefs, username);
 
   @override
   IconData get icon => Symbols.storefront_rounded;
@@ -222,6 +223,10 @@ class CdkMetaverseService extends _LinuxDoBalanceService {
 
   @override
   String get enabledKey => CdkUserInfoNotifier.enabledKey;
+
+  @override
+  bool isEnabledWith(SharedPreferences prefs, String? username) =>
+      CdkUserInfoNotifier.isEnabled(prefs, username);
 
   @override
   IconData get icon => Symbols.token_rounded;

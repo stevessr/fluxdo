@@ -18,6 +18,7 @@ import '../modules/metaverse/plugin/providers/metaverse_plugin_providers.dart';
 import '../modules/metaverse/plugin/ui/metaverse_plugin_dialogs.dart';
 import '../modules/metaverse/plugin/ui/metaverse_plugin_management_page.dart';
 import '../modules/metaverse/market/metaverse_market_page.dart';
+import '../providers/core_providers.dart';
 import '../services/storage/secret_store.dart';
 import '../services/network/exceptions/oauth_exception.dart';
 import '../services/toast_service.dart';
@@ -205,6 +206,8 @@ class _MetaversePageState extends ConsumerState<MetaversePage> {
       }
     });
     final theme = Theme.of(context);
+    // 内置服务开关按账号作用域保存，切号后需要重建卡片以反映新账号状态。
+    ref.watch(currentUserProvider.select((value) => value.value?.username));
     final services = ref.watch(metaverseServicesProvider);
     final cardLayout = ref.watch(metaverseCardLayoutProvider);
     final attention = ref.watch(metaverseAttentionProvider);

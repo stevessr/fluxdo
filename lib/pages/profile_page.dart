@@ -71,7 +71,6 @@ import '../utils/responsive.dart';
 import '../services/log/log_writer.dart';
 import '../providers/theme_provider.dart';
 import '../widgets/layout/master_detail_layout.dart';
-import '../services/account_manager.dart';
 import '../services/auth_session.dart';
 import '../theme/app_colors.dart';
 import '../widgets/common/emoji_text.dart';
@@ -146,13 +145,11 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
           .read(discourseServiceProvider)
           .getCurrentUsername();
       if (!mounted || !AuthSession().isValid(generation)) return;
-      // 开关状态按账号隔离存储，键名统一走 AccountManager 的命名规则。
-      bool enabledFor(String baseKey) =>
-          username != null &&
-          (prefs.getBool(AccountManager.accountScopedKey(baseKey, username)) ??
-              false);
-      final ldcEnabled = enabledFor(LdcUserInfoNotifier.enabledKey);
-      final cdkEnabled = enabledFor(CdkUserInfoNotifier.enabledKey);
+      // 开关状态按账号隔离存储，缺失时兼容旧版本的全局键。
+      final ldcEnabled =
+          username != null && LdcUserInfoNotifier.isEnabled(prefs, username);
+      final cdkEnabled =
+          username != null && CdkUserInfoNotifier.isEnabled(prefs, username);
       final useConnectStats =
           ref.read(profileStatsConfigProvider).dataSource ==
           StatsDataSource.connect;
@@ -705,14 +702,10 @@ class _ProfilePageState extends ConsumerState<ProfilePage> {
         final username = ref.watch(
           currentUserProvider.select((value) => value.value?.username),
         );
-        bool enabledFor(String baseKey) =>
-            username != null &&
-            (prefs.getBool(
-                  AccountManager.accountScopedKey(baseKey, username),
-                ) ??
-                false);
-        final ldcEnabled = enabledFor(LdcUserInfoNotifier.enabledKey);
-        final cdkEnabled = enabledFor(CdkUserInfoNotifier.enabledKey);
+        final ldcEnabled =
+            username != null && LdcUserInfoNotifier.isEnabled(prefs, username);
+        final cdkEnabled =
+            username != null && CdkUserInfoNotifier.isEnabled(prefs, username);
 
         if (!ldcEnabled && !cdkEnabled) return const SizedBox.shrink();
 

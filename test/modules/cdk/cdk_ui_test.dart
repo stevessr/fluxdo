@@ -708,11 +708,15 @@ void main() {
 
   testWidgets('CdkSessionGate 冷启动加载中不误报授权过期，网络失败点击重试可恢复', (tester) async {
     size(tester, 390);
-    await preferences.setBool(CdkUserInfoNotifier.enabledKey, true);
+    final scopedEnabledKey = CdkUserInfoNotifier.scopedKey(
+      CdkUserInfoNotifier.enabledKey,
+      'tester',
+    );
+    await preferences.setBool(scopedEnabledKey, true);
     await preferences.remove('cdk_user_info');
     await preferences.remove(CdkUserInfoNotifier.cachedUsernameKey);
     addTearDown(() async {
-      await preferences.remove(CdkUserInfoNotifier.enabledKey);
+      await preferences.remove(scopedEnabledKey);
       await preferences.remove('cdk_user_info');
       await preferences.remove(CdkUserInfoNotifier.cachedUsernameKey);
     });

@@ -27,12 +27,14 @@ final cdkClientProvider = FutureProvider.autoDispose<CdkClient>((ref) async {
   }
   final preferences = ref.watch(sharedPreferencesProvider);
   if (username == null ||
-      preferences.getBool(CdkUserInfoNotifier.enabledKey) != true) {
+      !CdkUserInfoNotifier.isEnabled(preferences, username)) {
     throw const OAuthExpiredException(serviceName: 'CDK');
   }
 
-  final cachedMatches =
-      preferences.getString(CdkUserInfoNotifier.cachedUsernameKey) == username;
+  final cachedMatches = CdkUserInfoNotifier.hasCachedUsername(
+    preferences,
+    username,
+  );
   final invalid = ref.watch(
     cdkUserInfoProvider.select(
       (v) =>
@@ -57,7 +59,7 @@ final cdkClientProvider = FutureProvider.autoDispose<CdkClient>((ref) async {
   Future<void> check() async {
     final current = ref.read(currentUserProvider).value;
     if (!ref.mounted ||
-        preferences.getBool(CdkUserInfoNotifier.enabledKey) != true ||
+        !CdkUserInfoNotifier.isEnabled(preferences, username) ||
         current?.username != username ||
         (userId != null && current?.id != userId)) {
       throw const OAuthExpiredException(serviceName: 'CDK');

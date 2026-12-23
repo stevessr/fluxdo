@@ -98,6 +98,9 @@ class AppStateRefresher {
     // invalidate provider，把旧账号请求带入新会话。
     _refreshEpoch++;
     final generation = AuthSession().generation;
+    // clearCache 会立即把 currentUserProvider 置为 null，必须在清理前记住
+    // 登出账号，才能关闭它的 LDC/CDK 作用域开关与缓存。
+    final logoutUsername = container.read(currentUserProvider).value?.username;
     await Future.wait([
       container.read(currentUserProvider.notifier).clearCache(),
       container.read(userSummaryProvider.notifier).clearCache(),
@@ -143,8 +146,17 @@ class AppStateRefresher {
     container.read(activeCategorySlugsProvider.notifier).reset();
     try {
       await clearVisits;
-      await container.read(ldcUserInfoProvider.notifier).disable();
-      await container.read(cdkUserInfoProvider.notifier).disable();
+      if (logoutUsername != null && logoutUsername.isNotEmpty) {
+        await container
+            .read(ldcUserInfoProvider.notifier)
+            .disableForAccount(logoutUsername);
+        await container
+            .read(cdkUserInfoProvider.notifier)
+            .disableForAccount(logoutUsername);
+      } else {
+        await container.read(ldcUserInfoProvider.notifier).disable();
+        await container.read(cdkUserInfoProvider.notifier).disable();
+      }
       await container.read(metaversePluginsProvider.notifier).signOutAll();
     } finally {
       // 登出后统一关闭旧账号打开的全部账号级 Hive Box，释放文件句柄与内存缓存
