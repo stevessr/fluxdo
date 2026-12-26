@@ -33,6 +33,8 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
   static const resourcePluginId = 'com.github.stevessr.stickers.resources';
   /// 资源包与生成器源码在插件目录仓按版本发布。
   static const resourceReleaseTag = 'stevessr-generator-v0.1.0';
+  /// 生成器开关变化时通知已打开的表情面板刷新插件入口。
+  static final ValueNotifier<int> enabledRevision = ValueNotifier<int>(0);
   static const _resourceUrl =
       'https://github.com/stevessr/fluxdo-plugins/releases/download/'
       '$resourceReleaseTag/stevessr-resources.fluxplugin';
@@ -72,12 +74,14 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
     ProviderContainer container,
   ) async {
     await setMetaverseServiceEnabled(container, enabledKey, true);
+    enabledRevision.value++;
     return true;
   }
 
   @override
   Future<void> disable(ProviderContainer container) async {
     await setMetaverseServiceEnabled(container, enabledKey, false);
+    enabledRevision.value++;
   }
 
   @override
@@ -86,6 +90,7 @@ class StevessrGeneratorMetaverseService extends MetaverseService {
     ProviderContainer container,
   ) async {
     await setMetaverseServiceEnabled(container, enabledKey, true);
+    enabledRevision.value++;
     return true;
   }
 

@@ -523,6 +523,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      # publish 作业没有 checkout 仓库，gh CLI 需要显式仓库上下文才能解析 release。
+      GH_REPO: ${{ github.repository }}
     concurrency:
       group: fluxdo-nightly-release
       cancel-in-progress: false

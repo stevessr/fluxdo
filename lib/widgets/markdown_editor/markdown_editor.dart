@@ -17,6 +17,7 @@ import '../../constants/composer_tool_defaults.dart';
 import '../../providers/preferences_provider.dart';
 import '../../services/discourse_cook_service.dart';
 import '../../services/emoji_handler.dart';
+import '../../services/external_plugin_service.dart';
 import '../../services/toast_service.dart';
 import '../../utils/emoji_shortcodes.dart';
 import '../../utils/platform_utils.dart';
@@ -1369,6 +1370,16 @@ class MarkdownEditorState extends ConsumerState<MarkdownEditor> {
     );
   }
 
+  /// 生成器返回的图片直接进入当前编辑器的上传队列，完成后插入正文。
+  void _onPluginImageAvailable(GeneratedPluginImage image) {
+    if (!mounted) return;
+    final future = _toolbarKey.currentState?.uploadImageFromBytes(
+      bytes: image.bytes,
+      fileName: image.fileName,
+    );
+    if (future != null) unawaited(future);
+  }
+
   /// 构建文本编辑器（可选包含 @提及自动补全）
   Widget _buildTextEditor() {
     final textField = TextField(
@@ -1485,6 +1496,7 @@ class MarkdownEditorState extends ConsumerState<MarkdownEditor> {
     // EmojiStickerPanel 只创建一次(见 _emojiPanelChild 注释);
     // 高度变化只影响外层 SizedBox,不触达 grid 子树。
     _emojiPanelChild ??= EmojiStickerPanel(
+      onGeneratedImage: _onPluginImageAvailable,
       // 桌面悬浮弹层:搜索走内联视图,布局按小窗收紧;
       // 面板内开 Navigator 层 sheet(表情包市场)前先收弹层
       inlineSearch: _isDesktop,

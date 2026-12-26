@@ -2,12 +2,14 @@ import 'dart:async';
 
 import 'package:common_ui/common_ui.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../modules/metaverse/builtin/stevessr_generator_service.dart';
 import '../../services/external_plugin_service.dart';
 import 'package:app_icons/app_icons.dart';
 
 import '../../models/emoji.dart';
+import '../../providers/core_providers.dart';
 import '../../utils/platform_utils.dart';
 import 'emoji_picker.dart';
 import 'sticker_picker.dart';
@@ -23,7 +25,7 @@ const double floatingTabHeightCompact = 40;
 ///
 /// 通过底部悬浮 Tab 或左右滑动切换"内置表情"和"表情包"两种模式。
 /// 使用 Stack 布局，内容区在底层，悬浮 Tab 在顶层。
-class EmojiStickerPanel extends StatefulWidget {
+class EmojiStickerPanel extends ConsumerStatefulWidget {
   /// 选中内置表情的回调
   final ValueChanged<Emoji> onEmojiSelected;
 
@@ -66,10 +68,10 @@ class EmojiStickerPanel extends StatefulWidget {
   });
 
   @override
-  State<EmojiStickerPanel> createState() => _EmojiStickerPanelState();
+  ConsumerState<EmojiStickerPanel> createState() => _EmojiStickerPanelState();
 }
 
-class _EmojiStickerPanelState extends State<EmojiStickerPanel>
+class _EmojiStickerPanelState extends ConsumerState<EmojiStickerPanel>
     with WidgetsBindingObserver {
   late final PageController _pageController;
   int _currentPage = 0;
@@ -223,9 +225,10 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
   void initState() {
     super.initState();
     _pageController = PageController();
-    if (widget.onGeneratedImage != null) {
-      WidgetsBinding.instance.addObserver(this);
-    }
+    WidgetsBinding.instance.addObserver(this);
+    StevessrGeneratorMetaverseService.enabledRevision.addListener(
+      _scheduleRefresh,
+    );
   }
 
   /// 依赖变化时只安排一次帧后刷新：生成器开关来自 Provider 之外的
@@ -249,6 +252,9 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    StevessrGeneratorMetaverseService.enabledRevision.removeListener(
+      _scheduleRefresh,
+    );
     _pageController.dispose();
     super.dispose();
   }
@@ -282,6 +288,12 @@ class _EmojiStickerPanelState extends State<EmojiStickerPanel>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    ref.listen(currentUserProvider.select((value) => value.value?.username), (
+      _,
+      _,
+    ) {
+      _scheduleRefresh();
+    });
     final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
     final tabHeight = widget.compact
         ? floatingTabHeightCompact

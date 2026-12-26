@@ -384,6 +384,47 @@ void main() {
         expect(prefs.containsKey(cacheKey), isFalse);
       });
 
+      testWidgets('首次开启服务成功后立即写入作用域状态并展示余额', (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        prefs = await SharedPreferences.getInstance();
+        load = () async => _userInfo;
+        container = ProviderContainer(
+          retry: (_, _) => null,
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            currentUserProvider.overrideWith(_CurrentUser.new),
+            ldcOAuthServiceProvider.overrideWithValue(
+              _LdcService(() => load()),
+            ),
+            cdkOAuthServiceProvider.overrideWithValue(
+              _CdkService(() => load()),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        late BuildContext capturedContext;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) {
+                capturedContext = context;
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        );
+        final service = isLdc
+            ? const LdcMetaverseService()
+            : const CdkMetaverseService();
+
+        expect(await service.enable(capturedContext, container), isTrue);
+        expect(service.isEnabled(container), isTrue);
+        expect(prefs.getBool(_scoped('${name}_enabled')), isTrue);
+        expect(prefs.getString(_scoped(cacheKey)), isNotNull);
+        expect(current().value, isNotNull);
+      });
+
       test('登出后按原账号清除作用域开关与缓存', () async {
         await initialize();
         await read();

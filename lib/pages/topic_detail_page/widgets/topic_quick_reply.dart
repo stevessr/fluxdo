@@ -13,6 +13,7 @@ import 'package:app_icons/app_icons.dart';
 import '../../../l10n/s.dart';
 import '../../../services/app_error_handler.dart';
 import '../../../services/discourse/discourse_service.dart';
+import '../../../services/external_plugin_service.dart';
 import '../../../widgets/content/discourse_html_content/image_utils.dart';
 import '../../../widgets/markdown_editor/uploads/upload_task_labels.dart';
 import '../../../utils/emoji_shortcodes.dart';
@@ -124,6 +125,7 @@ class _TopicQuickReplyLayerState extends State<TopicQuickReplyLayer>
   bool get _holdsPanel => _emojiMode || _returningToKeyboard;
 
   late final _emojiPanel = EmojiStickerPanel(
+    onGeneratedImage: _onPluginImageAvailable,
     onEmojiSelected: (emoji) => _insertEmoji(emoji.name),
     onStickerSelected: (text) => _session.insertText(text),
     onBackspace: () => deleteBackwardWithEmojiShortcodes(_session.text),
@@ -312,20 +314,35 @@ class _TopicQuickReplyLayerState extends State<TopicQuickReplyLayer>
       _ => null,
     };
     if (ext == null) return;
+    await _insertUploadedImageBytes(
+      data,
+      'ime_paste_${DateTime.now().microsecondsSinceEpoch}.$ext',
+    );
+  }
+
+  void _onPluginImageAvailable(GeneratedPluginImage image) {
+    if (!mounted) return;
+    unawaited(_insertUploadedImageBytes(image.bytes, image.fileName));
+  }
+
+  /// 将图片字节上传并插入当前快捷回复草稿；上传期间沿用图片占位与防重入。
+  Future<void> _insertUploadedImageBytes(
+    Uint8List bytes,
+    String fileName,
+  ) async {
     try {
       await _session.insertUploadedImage(() async {
         final cache = await getTemporaryDirectory();
         final directory = await cache.createTemp('quick_reply_');
         try {
-          final name = 'ime_paste_${DateTime.now().microsecondsSinceEpoch}.$ext';
-          final file = File('${directory.path}/$name');
-          await file.writeAsBytes(data);
+          final file = File('${directory.path}/$fileName');
+          await file.writeAsBytes(bytes);
           final result = await DiscourseService().uploadImage(file.path);
           final url = result.url;
           if (url != null) {
             DiscourseImageUtils.seedUploadUrl(result.shortUrl, url);
           }
-          return result.toMarkdown(alt: name);
+          return result.toMarkdown(alt: fileName);
         } finally {
           try {
             await directory.delete(recursive: true);
